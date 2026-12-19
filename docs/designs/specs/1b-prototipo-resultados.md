@@ -30,3 +30,5 @@ durante a seleção, o editor abriu com o recorte e copiar e colar funcionou. Um
 
 `--timing live --quick` com a borda verde de 1 px testado pelo usuário em 2026-12-19: funcionou
 (cópia sem abrir o editor). Um ciclo.
+
+Dimensões durante a seleção: legíveis no monitor do usuário em 2026-12-19.
