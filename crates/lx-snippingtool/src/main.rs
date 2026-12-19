@@ -19,6 +19,8 @@ mod capture_x11;
 mod clipboard;
 mod editor;
 mod history_view;
+#[cfg(target_os = "linux")]
+mod holder;
 mod icons;
 mod native_ui;
 mod notification;
@@ -31,7 +33,9 @@ use std::fs::{File, OpenOptions};
 #[cfg(target_os = "linux")]
 use std::os::fd::AsFd;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+#[cfg(not(target_os = "linux"))]
+use std::sync::Mutex;
 use std::time::Duration;
 
 use clap::{Parser, ValueEnum};
@@ -48,9 +52,7 @@ use lx_snip_core::capture::{CaptureTiming, EffectiveTiming, LiveSupport};
 use lx_snip_core::config::{load_or_default, AppConfig, CaptureMode};
 use lx_snip_core::delivery::{resolve, AfterCapture, DeliveryPlan, DeliveryRequest, EntryPoint};
 use lx_snip_core::export::{encode_rgba, render_and_export, ExportFormat};
-use lx_snip_core::platform::{
-    CaptureBackend, CapturedImage, ClipboardBackend, OutputGeometry, WindowBounds,
-};
+use lx_snip_core::platform::{CaptureBackend, CapturedImage, OutputGeometry, WindowBounds};
 use lx_snip_core::scene::Point;
 use lx_snip_core::storage::SnipStore;
 use lx_snip_core::telemetry::init_telemetry;
@@ -66,6 +68,7 @@ use crate::capture_x11::{list_x11_windows, X11CaptureBackend};
 type WaylandSourceBinding = ();
 #[cfg(target_os = "windows")]
 use crate::capture_windows::{list_windows, WindowsCaptureBackend};
+#[cfg(not(target_os = "linux"))]
 use crate::clipboard::AutoClipboardBackend;
 use crate::editor::{
     pick_color_via_system, save_as_via_portal, EditorAction, EditorMessage, EditorState, UiTheme,
@@ -74,6 +77,8 @@ use crate::history_view::{HistoryAction, HistoryMessage, HistoryState};
 use crate::overlay::{OverlayMessage, OverlayOutcome, OverlayState};
 use crate::recorder::{ActiveRecording, PreparedRecording};
 use crate::tray::{RecordingTrayHandle, TrayRecordingCmd};
+#[cfg(not(target_os = "linux"))]
+use lx_snip_core::platform::ClipboardBackend;
 
 /// Opções de modo de captura aceitas via argumento `--mode` da linha de comando.
 /// Armazena: variantes `Rect`, `Freeform`, `Window`, `Full` e `Record` | Principais métodos: `From<CliMode> for CaptureMode`
@@ -132,6 +137,18 @@ struct Cli {
     /// Register Ctrl+Shift+S global shortcut (gsettings on GNOME, Windows Run tray startup on Windows) and exit.
     #[arg(long)]
     install_shortcut: bool,
+
+    /// Internal: own the clipboard for a PNG read from stdin until it is replaced.
+    #[arg(long, hide = true)]
+    hold_clipboard: bool,
+
+    /// Internal: history file offered by the holder notification.
+    #[arg(long, hide = true, requires = "hold_clipboard")]
+    hold_notify: Option<PathBuf>,
+
+    /// Internal: offer editing from memory in the holder notification.
+    #[arg(long, hide = true, requires = "hold_clipboard")]
+    hold_offer_edit: bool,
 
     /// Run the experimental live-selection prototype on Wayland and exit.
     #[arg(long, hide = true)]
@@ -432,6 +449,7 @@ struct AppCore {
     origin: EntryPoint,
     /// Destino escolhido na linha de comando.
     after: Option<AfterCapture>,
+    #[cfg(not(target_os = "linux"))]
     pending_clipboard: Arc<Mutex<Option<ClipboardJob>>>,
     is_wayland: bool,
     system_dark: bool,
@@ -472,7 +490,7 @@ impl AppCore {
         delay_secs: u8,
         config: AppConfig,
         store: SnipStore,
-        pending_clipboard: Arc<Mutex<Option<ClipboardJob>>>,
+        #[cfg(not(target_os = "linux"))] pending_clipboard: Arc<Mutex<Option<ClipboardJob>>>,
         is_wayland: bool,
         system_dark: bool,
         capture_lock: Option<File>,
@@ -489,6 +507,7 @@ impl AppCore {
             preselected: None,
             origin: EntryPoint::Window,
             after: None,
+            #[cfg(not(target_os = "linux"))]
             pending_clipboard,
             is_wayland,
             system_dark,
@@ -787,9 +806,13 @@ impl AppCore {
                 }
                 match action {
                     Some(EditorAction::CopyAndExit(png_bytes)) => {
-                        self.copy_editor_png_task(png_bytes);
+                        let status = if self.copy_editor_png_task(png_bytes) {
+                            "Copied to clipboard"
+                        } else {
+                            "Copy failed"
+                        };
                         if let AppPhase::Editor(editor) = &mut self.phase {
-                            editor.status_text = Some("Copied to clipboard".to_string());
+                            editor.status_text = Some(status.to_string());
                         }
                         Task::none()
                     }
@@ -895,9 +918,13 @@ impl AppCore {
                         };
                         match rendered {
                             Ok(png_bytes) => {
-                                self.copy_editor_png_task(png_bytes);
+                                let status = if self.copy_editor_png_task(png_bytes) {
+                                    "Copied to clipboard"
+                                } else {
+                                    "Copy failed"
+                                };
                                 if let AppPhase::Editor(editor) = &mut self.phase {
-                                    editor.status_text = Some("Copied to clipboard".to_string());
+                                    editor.status_text = Some(status.to_string());
                                 }
                             }
                             Err(err) => {
@@ -969,14 +996,15 @@ impl AppCore {
                 };
                 match history.update(hist_msg) {
                     Some(HistoryAction::CopyPng { path, png_bytes }) => {
-                        if let Ok(mut guard) = self.pending_clipboard.lock() {
-                            *guard = Some(ClipboardJob {
-                                png_bytes,
-                                snip_path: path,
-                                offer_memory_edit: false,
-                            });
+                        if self.publish_clipboard(ClipboardJob {
+                            png_bytes,
+                            snip_path: path,
+                            offer_memory_edit: false,
+                        }) {
+                            iced::exit()
+                        } else {
+                            self.open_error_window("Copy failed".to_string())
                         }
-                        iced::exit()
                     }
                     Some(HistoryAction::OpenEditor(path)) => {
                         match EditorState::from_png_file(&path) {
@@ -1003,16 +1031,24 @@ impl AppCore {
                     }
                     native_ui::NativeHistoryEvent::Copy(path) => match std::fs::read(&path) {
                         Ok(png_bytes) => {
-                            rearm = false;
-                            if let Ok(mut guard) = self.pending_clipboard.lock() {
-                                *guard = Some(ClipboardJob {
-                                    png_bytes,
-                                    snip_path: path,
-                                    offer_memory_edit: false,
-                                });
+                            if self.publish_clipboard(ClipboardJob {
+                                png_bytes,
+                                snip_path: path,
+                                offer_memory_edit: false,
+                            }) {
+                                rearm = false;
+                                self.close_native_history();
+                                iced::exit()
+                            } else {
+                                if let Some(handle) = &self.native_history {
+                                    sync_history_to_native(
+                                        handle,
+                                        &self.store,
+                                        Some("Copy failed"),
+                                    );
+                                }
+                                Task::none()
                             }
-                            self.close_native_history();
-                            iced::exit()
                         }
                         Err(err) => {
                             if let Some(handle) = &self.native_history {
@@ -1640,9 +1676,35 @@ impl AppCore {
         self.native_history_rx = None;
     }
 
+    /// Publica uma cópia explícita. No Linux um processo próprio passa a ser o único dono;
+    /// nas demais plataformas a cópia é feita ao encerrar.
+    /// Input: `job` | Output: `true` se a cópia foi assumida (ou enfileirada fora do Linux).
+    fn publish_clipboard(&mut self, job: ClipboardJob) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            let notify_path = (self.config.notify && !job.snip_path.as_os_str().is_empty())
+                .then_some(job.snip_path.as_path());
+            let offer_edit = self.config.notify && job.offer_memory_edit;
+            match holder::spawn(&job.png_bytes, notify_path, offer_edit) {
+                Ok(()) => true,
+                Err(err) => {
+                    error!(error = %err, "failed to copy the snip");
+                    false
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.pending_clipboard
+                .lock()
+                .map(|mut guard| *guard = Some(job))
+                .is_ok()
+        }
+    }
+
     /// Grava a captura PNG no repositório local, agenda cópia na saída e atualiza clipboard em segundo plano.
-    /// Input: `&mut self`, `png_bytes` (`Vec<u8>`) | Output: `()`
-    fn copy_editor_png_task(&mut self, png_bytes: Vec<u8>) {
+    /// Input: `&mut self`, `png_bytes` (`Vec<u8>`) | Output: `true` se a cópia foi assumida
+    fn copy_editor_png_task(&mut self, png_bytes: Vec<u8>) -> bool {
         let snip_path = match self.store.save_png(&png_bytes) {
             Ok(path) => path,
             Err(err) => {
@@ -1650,21 +1712,20 @@ impl AppCore {
                 PathBuf::new()
             }
         };
-        if let Ok(mut guard) = self.pending_clipboard.lock() {
-            *guard = Some(ClipboardJob {
-                png_bytes: png_bytes.clone(),
-                snip_path,
-                offer_memory_edit: false,
+        #[cfg(not(target_os = "linux"))]
+        {
+            let now = png_bytes.clone();
+            tokio::spawn(async move {
+                if let Err(err) = AutoClipboardBackend::new().copy_png_and_hold(now).await {
+                    warn!(error = %err, "background clipboard copy failed");
+                }
             });
         }
-        tokio::spawn(async move {
-            if let Err(err) = AutoClipboardBackend::new()
-                .copy_png_and_hold(png_bytes)
-                .await
-            {
-                warn!(error = %err, "background clipboard copy failed");
-            }
-        });
+        self.publish_clipboard(ClipboardJob {
+            png_bytes,
+            snip_path,
+            offer_memory_edit: false,
+        })
     }
 
     /// Abre o editor de anotações usando janela nativa GTK4/Libadwaita quando disponível ou fallback Iced.
@@ -1903,14 +1964,11 @@ impl AppCore {
                         PathBuf::new()
                     };
                     if plan.copy {
-                        if let Ok(mut guard) = self.pending_clipboard.lock() {
-                            queued = true;
-                            *guard = Some(ClipboardJob {
-                                png_bytes,
-                                snip_path,
-                                offer_memory_edit: !plan.edit && !plan.history,
-                            });
-                        }
+                        queued = self.publish_clipboard(ClipboardJob {
+                            png_bytes,
+                            snip_path,
+                            offer_memory_edit: !plan.edit && !plan.history,
+                        });
                     }
                 }
                 Err(err) => {
@@ -2988,6 +3046,15 @@ fn main() {
     let cli = Cli::parse();
 
     #[cfg(target_os = "linux")]
+    if cli.hold_clipboard {
+        if let Err(err) = holder::run(cli.hold_notify, cli.hold_offer_edit) {
+            eprintln!("{err}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    #[cfg(target_os = "linux")]
     if cli.prototype_live {
         if let Err(err) = capture_live::run(&PathBuf::from("target/prototype-live")) {
             eprintln!("Protótipo ao vivo: {err}");
@@ -3113,7 +3180,9 @@ fn main() {
         AppPhase::Capturing
     };
 
+    #[cfg(not(target_os = "linux"))]
     let pending_clipboard: Arc<Mutex<Option<ClipboardJob>>> = Arc::new(Mutex::new(None));
+    #[cfg(not(target_os = "linux"))]
     let notify = config.notify;
 
     #[cfg(target_os = "linux")]
@@ -3127,6 +3196,7 @@ fn main() {
                 delay_secs,
                 config.clone(),
                 store.clone(),
+                #[cfg(not(target_os = "linux"))]
                 pending_clipboard.clone(),
                 is_wayland,
                 system_dark,
@@ -3172,6 +3242,7 @@ fn main() {
             delay_secs,
             config,
             store,
+            #[cfg(not(target_os = "linux"))]
             pending_clipboard.clone(),
             is_wayland,
             system_dark,
@@ -3194,56 +3265,27 @@ fn main() {
         }
     }
 
-    // Release the single-instance capture lock before entering the post-copy clipboard-holder loop.
+    // Release the single-instance capture lock before exiting.
     drop(lock_guard.take());
 
+    // No Linux cada cópia já tem seu processo responsável; nada é republicado aqui.
+    #[cfg(not(target_os = "linux"))]
     if let Some(job) = pending_clipboard.lock().ok().and_then(|mut g| g.take()) {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build();
         if let Ok(rt) = rt {
             rt.block_on(async move {
-                #[cfg(target_os = "linux")]
+                // Edição a partir da memória só existe no Linux.
+                let _ = job.offer_memory_edit;
+                if let Err(err) = AutoClipboardBackend::new()
+                    .copy_png_and_hold(job.png_bytes)
+                    .await
                 {
-                    if notify && !job.snip_path.as_os_str().is_empty() {
-                        let path = job.snip_path.clone();
-                        tokio::spawn(async move {
-                            notification::notify_and_listen_for_edit(path).await;
-                        });
-                    }
-                    let memory_edit = (notify && job.offer_memory_edit).then(|| {
-                        let sent = Arc::new(std::sync::atomic::AtomicU32::new(0));
-                        tokio::spawn(notification::notify_and_listen_for_edit_in_memory(
-                            sent.clone(),
-                            job.png_bytes.clone(),
-                        ));
-                        sent
-                    });
-                    if let Err(err) = AutoClipboardBackend::new()
-                        .copy_png_and_hold(job.png_bytes)
-                        .await
-                    {
-                        warn!(error = %err, "clipboard holder exited with error");
-                    }
-                    // Sem o conteúdo em memória, a ação "Edit" não pode continuar oferecida.
-                    if let Some(sent) = memory_edit {
-                        notification::withdraw(sent.load(std::sync::atomic::Ordering::SeqCst))
-                            .await;
-                    }
+                    warn!(error = %err, "clipboard copy failed");
                 }
-                #[cfg(not(target_os = "linux"))]
-                {
-                    // Edição a partir da memória só existe no Linux.
-                    let _ = job.offer_memory_edit;
-                    if let Err(err) = AutoClipboardBackend::new()
-                        .copy_png_and_hold(job.png_bytes)
-                        .await
-                    {
-                        warn!(error = %err, "clipboard copy failed");
-                    }
-                    if notify && !job.snip_path.as_os_str().is_empty() {
-                        notification::notify_and_listen_for_edit(job.snip_path).await;
-                    }
+                if notify && !job.snip_path.as_os_str().is_empty() {
+                    notification::notify_and_listen_for_edit(job.snip_path).await;
                 }
             });
         }

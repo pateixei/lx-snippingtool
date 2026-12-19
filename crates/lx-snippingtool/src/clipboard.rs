@@ -1,9 +1,11 @@
 //! Módulo: `clipboard`
 //! Objetivos: Manter a posse da imagem PNG na área de transferência no Linux (`wl-clipboard-rs` no Wayland, `x11rb` no X11/XWayland) e publicar `PNG` + `CF_DIB` nativamente no Windows 11.
-//! Principais itens: `WaylandClipboardBackend`, `X11ClipboardBackend`, `AutoClipboardBackend`, `copy_wayland_blocking` e `copy_x11_blocking`.
-//! Última alteração: 2026-11-20
+//! Principais itens: `hold_png` (Linux), `AutoClipboardBackend` (Windows), `copy_wayland_blocking` e `copy_x11_blocking`.
+//! Última alteração: 2026-12-19
 
-use lx_snip_core::platform::{ClipboardBackend, PlatformError, PlatformFuture};
+use lx_snip_core::platform::PlatformError;
+#[cfg(target_os = "windows")]
+use lx_snip_core::platform::{ClipboardBackend, PlatformFuture};
 #[cfg(target_os = "linux")]
 use tracing::{debug, info, warn};
 
@@ -19,78 +21,24 @@ mod linux_clipboard {
     use x11rb::protocol::Event;
     use x11rb::rust_connection::RustConnection;
 
-    /// Implementa o backend de clipboard para compositores Wayland com suporte a `data-control`.
-    /// Armazena: estrutura unitária sem campos | Principais métodos: `copy_png_and_hold`.
-    #[derive(Debug, Default, Clone, Copy)]
-    pub struct WaylandClipboardBackend;
-
-    impl ClipboardBackend for WaylandClipboardBackend {
-        /// Publica `png_bytes` via `wl-clipboard-rs` em thread bloqueante até a posse mudar.
-        /// Input: `&self` e `png_bytes` | Output: `PlatformFuture` indicando conclusão ou erro.
-        fn copy_png_and_hold(&self, png_bytes: Vec<u8>) -> PlatformFuture<'_, ()> {
-            Box::pin(async move {
-                tokio::task::spawn_blocking(move || copy_wayland_blocking(png_bytes))
-                    .await
-                    .map_err(|e| {
-                        PlatformError::ClipboardFailed(format!(
-                            "Wayland clipboard task panicked: {e}"
-                        ))
-                    })?
-            })
-        }
-    }
-
-    /// Implementa o backend de clipboard X11/XWayland segurando a seleção `CLIPBOARD` via `x11rb`.
-    /// Armazena: estrutura unitária sem campos | Principais métodos: `copy_png_and_hold`.
-    #[derive(Debug, Default, Clone, Copy)]
-    pub struct X11ClipboardBackend;
-
-    impl ClipboardBackend for X11ClipboardBackend {
-        /// Publica `png_bytes` via servidor X11/XWayland em thread bloqueante até perder a seleção.
-        /// Input: `&self` e `png_bytes` | Output: `PlatformFuture` indicando conclusão ou erro.
-        fn copy_png_and_hold(&self, png_bytes: Vec<u8>) -> PlatformFuture<'_, ()> {
-            Box::pin(async move {
-                tokio::task::spawn_blocking(move || copy_x11_blocking(png_bytes))
-                    .await
-                    .map_err(|e| {
-                        PlatformError::ClipboardFailed(format!("X11 clipboard task panicked: {e}"))
-                    })?
-            })
-        }
-    }
-
-    /// Escolhe automaticamente entre `WaylandClipboardBackend` e `X11ClipboardBackend` com fallback em GNOME.
-    /// Armazena: estrutura unitária sem campos | Principais métodos: `new`, `copy_png_and_hold`.
-    #[derive(Debug, Default, Clone, Copy)]
-    pub struct AutoClipboardBackend;
-
-    impl AutoClipboardBackend {
-        /// Cria uma nova instância de `AutoClipboardBackend`.
-        /// Input: nenhum | Output: `AutoClipboardBackend`.
-        pub const fn new() -> Self {
-            Self
-        }
-    }
-
-    impl ClipboardBackend for AutoClipboardBackend {
-        /// Publica `png_bytes` usando `wl-clipboard-rs` fora do GNOME ou fallback direto no X11/XWayland.
-        /// Input: `&self` e `png_bytes` | Output: `PlatformFuture` indicando sucesso ou erro.
-        fn copy_png_and_hold(&self, png_bytes: Vec<u8>) -> PlatformFuture<'_, ()> {
-            Box::pin(async move {
-                if std::env::var_os("WAYLAND_DISPLAY").is_some() && !is_gnome_session() {
-                    match WaylandClipboardBackend
-                        .copy_png_and_hold(png_bytes.clone())
-                        .await
-                    {
-                        Ok(()) => return Ok(()),
-                        Err(err) => {
-                            warn!(error = %err, "wl-clipboard-rs failed; falling back to X11/XWayland clipboard");
-                        }
-                    }
+    /// Assume a área de transferência nesta thread e a mantém até ser substituída.
+    /// Input: `png_bytes` e `on_ready` (chamado ao assumir a posse) | Output: `Result<(), PlatformError>`.
+    pub fn hold_png(png_bytes: Vec<u8>, on_ready: impl FnOnce()) -> Result<(), PlatformError> {
+        let mut on_ready = Some(on_ready);
+        let mut ready = move || {
+            if let Some(callback) = on_ready.take() {
+                callback();
+            }
+        };
+        if std::env::var_os("WAYLAND_DISPLAY").is_some() && !is_gnome_session() {
+            match copy_wayland_blocking(png_bytes.clone(), &mut ready) {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    warn!(error = %err, "wl-clipboard-rs failed; falling back to X11/XWayland clipboard");
                 }
-                X11ClipboardBackend.copy_png_and_hold(png_bytes).await
-            })
+            }
         }
+        copy_x11_blocking(png_bytes, ready)
     }
 
     /// Verifica pelas variáveis de ambiente se a sessão atual é GNOME (onde falta `wlr-data-control`).
@@ -103,14 +51,22 @@ mod linux_clipboard {
 
     /// Serve `image/png` em primeiro plano via `wl-clipboard-rs` até outro aplicativo assumir o clipboard.
     /// Input: vetor `png_bytes` | Output: `Result<(), PlatformError>`.
-    fn copy_wayland_blocking(png_bytes: Vec<u8>) -> Result<(), PlatformError> {
+    fn copy_wayland_blocking(
+        png_bytes: Vec<u8>,
+        on_ready: impl FnOnce(),
+    ) -> Result<(), PlatformError> {
         let mut opts = Options::new();
         opts.foreground(true);
-        opts.copy(
-            Source::Bytes(png_bytes.into_boxed_slice()),
-            MimeType::Specific("image/png".to_string()),
-        )
-        .map_err(|e| PlatformError::ClipboardFailed(format!("wl-clipboard-rs copy failed: {e}")))?;
+        let failed =
+            |e| PlatformError::ClipboardFailed(format!("wl-clipboard-rs copy failed: {e}"));
+        let prepared = opts
+            .prepare_copy(
+                Source::Bytes(png_bytes.into_boxed_slice()),
+                MimeType::Specific("image/png".to_string()),
+            )
+            .map_err(failed)?;
+        on_ready();
+        prepared.serve().map_err(failed)?;
         info!("Wayland clipboard ownership released");
         Ok(())
     }
@@ -127,7 +83,7 @@ mod linux_clipboard {
 
     /// Cria uma janela X11 oculta, adquire `CLIPBOARD` e atende `SelectionRequest` até receber `SelectionClear`.
     /// Input: vetor `png_bytes` | Output: `Result<(), PlatformError>`.
-    fn copy_x11_blocking(png_bytes: Vec<u8>) -> Result<(), PlatformError> {
+    fn copy_x11_blocking(png_bytes: Vec<u8>, on_ready: impl FnOnce()) -> Result<(), PlatformError> {
         let (conn, screen_num) = RustConnection::connect(None)
             .map_err(|e| PlatformError::ClipboardFailed(format!("X11 connect failed: {e}")))?;
         let screen = &conn.setup().roots[screen_num];
@@ -179,6 +135,7 @@ mod linux_clipboard {
         }
 
         info!("X11/XWayland clipboard holder active for image/png");
+        on_ready();
 
         loop {
             let event = match conn.wait_for_event() {
@@ -403,8 +360,8 @@ mod windows_clipboard {
 }
 
 #[cfg(target_os = "linux")]
+pub use linux_clipboard::hold_png;
+#[cfg(target_os = "linux")]
 #[allow(unused_imports)]
-pub use linux_clipboard::{AutoClipboardBackend, WaylandClipboardBackend, X11ClipboardBackend};
-
 #[cfg(target_os = "windows")]
 pub use windows_clipboard::AutoClipboardBackend;
