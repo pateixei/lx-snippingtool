@@ -1,6 +1,6 @@
 //! Módulo: `main`
 //! Objetivos: Ponto de entrada do binário `lx-snippingtool`, gerenciando parsing de CLI, trava de instância única, despacho entre runners (`iced::daemon` no X11/GNOME/Windows e `iced_layershell` no KDE/wlroots), integração opcional com GTK4/Libadwaita no Linux, bandeja/atalho global (`--tray`), abertura de pasta salva e manutenção de clipboard/notificação pós-saída.
-//! Principais itens: `Cli`, `CliTiming`, `resolve_live`, `AppPhase`, `AppMessage`, `AppCore`, `IcedApp`, `LayerShellApp` (Linux), `open_saved_folder` e `main`
+//! Principais itens: `Cli`, `CliTiming`, `CliAfter`, `delivery_plan`, `resolve_live`, `AppPhase`, `AppMessage`, `AppCore`, `IcedApp`, `LayerShellApp` (Linux), `open_saved_folder` e `main`
 //! Última alteração: 2026-12-19
 
 #![cfg_attr(
@@ -46,6 +46,7 @@ use iced_layershell::settings::LayerShellSettings;
 use iced_layershell::{to_layer_message, WindowInfoMarker};
 use lx_snip_core::capture::{CaptureTiming, EffectiveTiming, LiveSupport};
 use lx_snip_core::config::{load_or_default, AppConfig, CaptureMode};
+use lx_snip_core::delivery::{resolve, AfterCapture, DeliveryPlan, DeliveryRequest, EntryPoint};
 use lx_snip_core::export::{encode_rgba, render_and_export, ExportFormat};
 use lx_snip_core::platform::{
     CaptureBackend, CapturedImage, ClipboardBackend, OutputGeometry, WindowBounds,
@@ -139,6 +140,54 @@ struct Cli {
     /// When to take the pixels: auto, frozen, or live (experimental, GNOME Wayland, rect only).
     #[arg(long, value_enum, default_value = "auto", conflicts_with_all = ["editor", "history"])]
     timing: CliTiming,
+
+    /// Quick capture: copy the image and do not open the editor.
+    #[arg(long, conflicts_with_all = ["editor", "history"])]
+    quick: bool,
+
+    /// What to do with the captured image (overrides --quick and preferences).
+    #[arg(long, value_enum, conflicts_with_all = ["editor", "history"])]
+    after: Option<CliAfter>,
+}
+
+/// Destino explícito da captura aceito na linha de comando.
+/// Armazena: variantes `Copy`, `Edit` e `CopyEdit` | Principais métodos: conversão para `AfterCapture`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CliAfter {
+    /// Copia e encerra.
+    Copy,
+    /// Abre o editor.
+    Edit,
+    /// Copia e abre o editor.
+    CopyEdit,
+}
+
+impl From<CliAfter> for AfterCapture {
+    /// Converte a opção da linha de comando no contrato do núcleo.
+    /// Input: `CliAfter` | Output: `AfterCapture`.
+    fn from(value: CliAfter) -> Self {
+        match value {
+            CliAfter::Copy => AfterCapture::Copy,
+            CliAfter::Edit => AfterCapture::Edit,
+            CliAfter::CopyEdit => AfterCapture::CopyEdit,
+        }
+    }
+}
+
+/// Resolve o destino da captura a partir da linha de comando e das preferências.
+/// Input: origem, escolha explícita e `AppConfig` | Output: `DeliveryPlan`.
+fn delivery_plan(
+    origin: EntryPoint,
+    after: Option<AfterCapture>,
+    config: &AppConfig,
+) -> DeliveryPlan {
+    resolve(DeliveryRequest {
+        origin,
+        after,
+        auto_copy: config.auto_copy,
+        history: config.save_original_to_history,
+        ..DeliveryRequest::default()
+    })
 }
 
 /// Momento da captura aceito na linha de comando.
@@ -347,7 +396,7 @@ enum AppMessage {
 }
 
 /// Núcleo de estado e lógica compartilhado entre os daemons `IcedApp` e `LayerShellApp`.
-/// Armazena: `phase`, `mode`, `delay_secs`, `config`, `store`, `windows`, `outputs`, `wayland_binding`, `preselected`, `pending_clipboard`, `is_wayland`, `system_dark`, `capture_lock`, `prepared_recording`, `active_recording`, `recording_tray`, `recording_tray_rx`, `native_delay`, `native_bar`, `native_bar_rx`, `native_done`, `native_done_rx`, `native_editor`, `native_editor_rx`, `native_history`, `native_history_rx` | Principais métodos: `new`, `initial_iced_task`, `update_core`, `view_core`, `open_editor_window`, `open_history_window`, `open_error_window`, `current_dark_theme`
+/// Armazena: `phase`, `mode`, `delay_secs`, `config`, `store`, `windows`, `outputs`, `wayland_binding`, `preselected`, `origin`, `after`, `pending_clipboard`, `is_wayland`, `system_dark`, `capture_lock`, `prepared_recording`, `active_recording`, `recording_tray`, `recording_tray_rx`, `native_delay`, `native_bar`, `native_bar_rx`, `native_done`, `native_done_rx`, `native_editor`, `native_editor_rx`, `native_history`, `native_history_rx` | Principais métodos: `new`, `initial_iced_task`, `update_core`, `view_core`, `open_editor_window`, `open_history_window`, `open_error_window`, `current_dark_theme`
 struct AppCore {
     phase: AppPhase,
     mode: CaptureMode,
@@ -359,6 +408,10 @@ struct AppCore {
     wayland_binding: Option<WaylandSourceBinding>,
     /// Recorte já selecionado ao vivo, entregue na inicialização.
     preselected: Option<CapturedImage>,
+    /// Origem da captura, que define o destino padrão.
+    origin: EntryPoint,
+    /// Destino escolhido na linha de comando.
+    after: Option<AfterCapture>,
     pending_clipboard: Arc<Mutex<Option<ClipboardJob>>>,
     is_wayland: bool,
     system_dark: bool,
@@ -414,6 +467,8 @@ impl AppCore {
             outputs: Vec::new(),
             wayland_binding: None,
             preselected: None,
+            origin: EntryPoint::Window,
+            after: None,
             pending_clipboard,
             is_wayland,
             system_dark,
@@ -1807,10 +1862,13 @@ impl AppCore {
     fn handle_captured_rgba(&mut self, rgba: Vec<u8>, width: u32, height: u32) -> Task<AppMessage> {
         // Capture overlay is finished; release single-instance capture lock so new captures can start.
         self.capture_lock = None;
-        if self.config.auto_copy || self.config.save_original_to_history {
+        let plan = delivery_plan(self.origin, self.after, &self.config);
+        // Sem editor, a cópia precisa ter sido enfileirada; senão o editor abre.
+        let mut queued = false;
+        if plan.copy || plan.history {
             match encode_rgba(&rgba, width, height, ExportFormat::Png) {
                 Ok(png_bytes) => {
-                    let snip_path = if self.config.save_original_to_history {
+                    let snip_path = if plan.history {
                         match self.store.save_png(&png_bytes) {
                             Ok(path) => path,
                             Err(err) => {
@@ -1821,8 +1879,9 @@ impl AppCore {
                     } else {
                         PathBuf::new()
                     };
-                    if self.config.auto_copy {
+                    if plan.copy {
                         if let Ok(mut guard) = self.pending_clipboard.lock() {
+                            queued = true;
                             *guard = Some(ClipboardJob {
                                 png_bytes,
                                 snip_path,
@@ -1834,6 +1893,10 @@ impl AppCore {
                     error!(error = %err, "failed to encode captured PNG");
                 }
             }
+        }
+        if queued && !plan.edit {
+            // A cópia é mantida depois que a interface encerra.
+            return iced::exit();
         }
         self.open_editor_window(
             EditorState::new(rgba, width, height).with_theme(UiTheme::from_dark(self.system_dark)),
@@ -2997,6 +3060,13 @@ fn main() {
         None
     };
 
+    let origin = if cli.quick {
+        EntryPoint::Quick
+    } else {
+        EntryPoint::Window
+    };
+    let after = cli.after.map(AfterCapture::from);
+
     let system_dark = native_ui::detect_system_dark_theme();
     let initial_phase = if let Some(path) = &cli.editor {
         match EditorState::from_png_file(path) {
@@ -3021,7 +3091,7 @@ fn main() {
         let use_layershell =
             preselected.is_none() && is_capture_invocation && should_use_layershell(is_wayland);
         if use_layershell {
-            let core = AppCore::new(
+            let mut core = AppCore::new(
                 initial_phase.clone(),
                 mode,
                 delay_secs,
@@ -3032,6 +3102,8 @@ fn main() {
                 system_dark,
                 lock_guard.take(),
             );
+            core.origin = origin;
+            core.after = after;
             let res = iced_layershell::build_pattern::daemon(
                 LayerShellApp::namespace,
                 LayerShellApp::update,
@@ -3076,6 +3148,8 @@ fn main() {
             lock_guard.take(),
         );
         core.preselected = preselected.take();
+        core.origin = origin;
+        core.after = after;
         let res = iced::daemon(IcedApp::title, IcedApp::update, IcedApp::view)
             .theme(IcedApp::theme)
             .subscription(IcedApp::subscription)
@@ -3134,6 +3208,20 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delivery_follows_entry_point_and_explicit_choice() {
+        let config = AppConfig {
+            auto_copy: false,
+            ..AppConfig::default()
+        };
+        let window = delivery_plan(EntryPoint::Window, None, &config);
+        assert!(window.edit && !window.copy);
+        let quick = delivery_plan(EntryPoint::Quick, None, &config);
+        assert!(quick.copy && !quick.edit);
+        let both = delivery_plan(EntryPoint::Quick, Some(AfterCapture::CopyEdit), &config);
+        assert!(both.copy && both.edit);
+    }
 
     #[test]
     fn live_timing_is_explicit_and_never_silently_replaced() {
