@@ -1,6 +1,6 @@
 //! Módulo: `main`
 //! Objetivos: Ponto de entrada do binário `lx-snippingtool`, gerenciando parsing de CLI, trava de instância única, despacho entre runners (`iced::daemon` no X11/GNOME/Windows e `iced_layershell` no KDE/wlroots), integração opcional com GTK4/Libadwaita no Linux, bandeja/atalho global (`--tray`), abertura de pasta salva e manutenção de clipboard/notificação pós-saída.
-//! Principais itens: `Cli`, `CliTiming`, `CliAfter`, `delivery_plan`, `resolve_live`, `AppPhase`, `AppMessage`, `AppCore`, `IcedApp`, `LayerShellApp` (Linux), `open_saved_folder` e `main`
+//! Principais itens: `Cli`, `CliTiming`, `CliAfter`, `delivery_plan`, `editor_from_reader`, `resolve_live`, `AppPhase`, `AppMessage`, `AppCore`, `IcedApp`, `LayerShellApp` (Linux), `open_saved_folder` e `main`
 //! Última alteração: 2026-12-19
 
 #![cfg_attr(
@@ -194,6 +194,20 @@ fn delivery_plan(
     })
 }
 
+/// Abre o editor a partir de um PNG recebido por um leitor, sem arquivo intermediário.
+/// Input: `reader` com os bytes do PNG | Output: `EditorState` ou mensagem de erro.
+fn editor_from_reader(mut reader: impl std::io::Read) -> Result<EditorState, String> {
+    let mut bytes = Vec::new();
+    reader
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("failed to read image: {e}"))?;
+    let image = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
+        .map_err(|e| format!("failed to decode image: {e}"))?
+        .to_rgba8();
+    let (width, height) = image.dimensions();
+    Ok(EditorState::new(image.into_raw(), width, height))
+}
+
 /// Momento da captura aceito na linha de comando.
 /// Armazena: variantes `Auto`, `Live` e `Frozen` | Principais métodos: conversão para `CaptureTiming`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -252,6 +266,8 @@ fn resolve_live(
 struct ClipboardJob {
     png_bytes: Vec<u8>,
     snip_path: PathBuf,
+    /// Cópia sem editor nem arquivo: a notificação edita a partir da memória.
+    offer_memory_edit: bool,
 }
 
 /// Wrapper clonável com mutex assíncrono em torno da gravação de tela ativa.
@@ -957,6 +973,7 @@ impl AppCore {
                             *guard = Some(ClipboardJob {
                                 png_bytes,
                                 snip_path: path,
+                                offer_memory_edit: false,
                             });
                         }
                         iced::exit()
@@ -991,6 +1008,7 @@ impl AppCore {
                                 *guard = Some(ClipboardJob {
                                     png_bytes,
                                     snip_path: path,
+                                    offer_memory_edit: false,
                                 });
                             }
                             self.close_native_history();
@@ -1636,6 +1654,7 @@ impl AppCore {
             *guard = Some(ClipboardJob {
                 png_bytes: png_bytes.clone(),
                 snip_path,
+                offer_memory_edit: false,
             });
         }
         tokio::spawn(async move {
@@ -1889,6 +1908,7 @@ impl AppCore {
                             *guard = Some(ClipboardJob {
                                 png_bytes,
                                 snip_path,
+                                offer_memory_edit: !plan.edit && !plan.history,
                             });
                         }
                     }
@@ -3073,7 +3093,12 @@ fn main() {
 
     let system_dark = native_ui::detect_system_dark_theme();
     let initial_phase = if let Some(path) = &cli.editor {
-        match EditorState::from_png_file(path) {
+        let loaded = if path.as_os_str() == "-" {
+            editor_from_reader(std::io::stdin().lock())
+        } else {
+            EditorState::from_png_file(path)
+        };
+        match loaded {
             Ok(ed) => AppPhase::Editor(ed.with_theme(UiTheme::from_dark(system_dark))),
             Err(err) => AppPhase::Error(err),
         }
@@ -3186,15 +3211,29 @@ fn main() {
                             notification::notify_and_listen_for_edit(path).await;
                         });
                     }
+                    let memory_edit = (notify && job.offer_memory_edit).then(|| {
+                        let id = notification::new_notification_id();
+                        tokio::spawn(notification::notify_and_listen_for_edit_in_memory(
+                            id.clone(),
+                            job.png_bytes.clone(),
+                        ));
+                        id
+                    });
                     if let Err(err) = AutoClipboardBackend::new()
                         .copy_png_and_hold(job.png_bytes)
                         .await
                     {
                         warn!(error = %err, "clipboard holder exited with error");
                     }
+                    // Sem o conteúdo em memória, a ação "Edit" não pode continuar oferecida.
+                    if let Some(id) = memory_edit {
+                        notification::withdraw(&id).await;
+                    }
                 }
                 #[cfg(not(target_os = "linux"))]
                 {
+                    // Edição a partir da memória só existe no Linux.
+                    let _ = job.offer_memory_edit;
                     if let Err(err) = AutoClipboardBackend::new()
                         .copy_png_and_hold(job.png_bytes)
                         .await
@@ -3213,6 +3252,17 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editor_opens_from_png_bytes_without_a_file() {
+        let png = encode_rgba(&[255; 24], 3, 2, ExportFormat::Png);
+        assert!(png.is_ok());
+        if let Ok(png) = png {
+            let editor = editor_from_reader(png.as_slice());
+            assert!(matches!(editor, Ok(e) if e.width == 3 && e.height == 2));
+        }
+        assert!(editor_from_reader(&b"not a png"[..]).is_err());
+    }
 
     #[test]
     fn delivery_follows_entry_point_and_explicit_choice() {

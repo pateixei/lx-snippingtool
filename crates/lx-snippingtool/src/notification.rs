@@ -1,7 +1,7 @@
 //! Módulo: `notification`
 //! Objetivos: Enviar notificações desktop pós-cópia (`ashpd` no Linux; WinRT Toast Notification com `AppUserModelID` no Windows 11) e abrir o editor ao clicar em "Edit".
-//! Principais itens: `notify_and_listen_for_edit` e `spawn_editor` (além de `APP_AUMID` e `ensure_aumid_registered` no Windows).
-//! Última alteração: 2026-11-20
+//! Principais itens: `notify_and_listen_for_edit`, `notify_and_listen_for_edit_in_memory`, `withdraw` e `spawn_editor` (além de `APP_AUMID` e `ensure_aumid_registered` no Windows).
+//! Última alteração: 2026-12-19
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -42,15 +42,59 @@ pub fn ensure_aumid_registered() {
     });
 }
 
-/// Envia uma notificação de imagem copiada e aguarda o clique na ação "Edit" para abrir o editor.
-/// Input: `snip_path` do PNG salvo localmente | Output: futuro assíncrono sem retorno (efeito colateral D-Bus no Linux).
+/// Notifica a cópia de uma captura já salva e abre o editor se a ação "Edit" for escolhida.
+/// Input: `snip_path` do PNG no histórico | Output: futuro que aguarda a ação.
 #[cfg(target_os = "linux")]
 pub async fn notify_and_listen_for_edit(snip_path: PathBuf) {
+    let id = new_notification_id();
+    notify_and_wait(&id, || {
+        info!(path = %snip_path.display(), "notification clicked; launching editor");
+        spawn_editor(&snip_path);
+    })
+    .await;
+}
+
+/// Notifica a cópia de uma captura mantida só em memória; "Edit" envia o PNG ao editor por stdin.
+/// Input: `id` da notificação e `png` | Output: futuro que aguarda a ação, sem criar arquivo.
+#[cfg(target_os = "linux")]
+pub async fn notify_and_listen_for_edit_in_memory(id: String, png: Vec<u8>) {
+    notify_and_wait(&id, || {
+        info!("notification clicked; launching editor from memory");
+        spawn_editor_from_memory(png);
+    })
+    .await;
+}
+
+/// Gera um identificador único de notificação.
+/// Input: nenhum | Output: texto do identificador.
+#[cfg(target_os = "linux")]
+pub fn new_notification_id() -> String {
+    format!("lx-snip-{}", uuid::Uuid::new_v4())
+}
+
+/// Retira a notificação quando o conteúdo que ela oferecia deixa de existir.
+/// Input: `id` da notificação | Output: nenhum (falhas são apenas registradas).
+#[cfg(target_os = "linux")]
+pub async fn withdraw(id: &str) {
+    use ashpd::desktop::notification::NotificationProxy;
+
+    match NotificationProxy::new().await {
+        Ok(proxy) => {
+            if let Err(err) = proxy.remove_notification(id).await {
+                warn!(error = %err, "failed to remove expired notification");
+            }
+        }
+        Err(err) => warn!(error = %err, "failed to create ashpd NotificationProxy"),
+    }
+}
+
+/// Publica a notificação pelo portal e executa `on_edit` se a ação for acionada.
+/// Input: `id` e `on_edit` | Output: futuro que termina após a ação ou em falha do portal.
+#[cfg(target_os = "linux")]
+async fn notify_and_wait(id: &str, on_edit: impl FnOnce()) {
     use ashpd::desktop::notification::{Button, Notification, NotificationProxy};
     use tracing::debug;
-    use uuid::Uuid;
 
-    let notif_id = format!("lx-snip-{}", Uuid::new_v4());
     let proxy = match NotificationProxy::new().await {
         Ok(p) => p,
         Err(err) => {
@@ -64,7 +108,7 @@ pub async fn notify_and_listen_for_edit(snip_path: PathBuf) {
         .default_action("edit")
         .button(Button::new("Edit", "edit"));
 
-    if let Err(err) = proxy.add_notification(&notif_id, notification).await {
+    if let Err(err) = proxy.add_notification(id, notification).await {
         warn!(error = %err, "failed to send desktop notification");
         return;
     }
@@ -79,10 +123,9 @@ pub async fn notify_and_listen_for_edit(snip_path: PathBuf) {
 
     use iced::futures::StreamExt;
     while let Some(action) = stream.next().await {
-        if action.id() == notif_id && action.name() == "edit" {
-            info!(path = %snip_path.display(), "notification clicked; launching editor");
-            spawn_editor(&snip_path);
-            let _ = proxy.remove_notification(&notif_id).await;
+        if action.id() == id && action.name() == "edit" {
+            on_edit();
+            let _ = proxy.remove_notification(id).await;
             break;
         }
     }
@@ -199,5 +242,33 @@ fn spawn_editor(snip_path: &Path) {
 
     if let Err(err) = Command::new(exe).arg("--editor").arg(snip_path).spawn() {
         warn!(error = %err, path = %snip_path.display(), "failed to spawn --editor process");
+    }
+}
+
+/// Inicia o editor com `--editor -` e entrega o PNG pela entrada padrão.
+/// Input: `png` em memória | Output: nenhum (gera processo filho desacoplado).
+#[cfg(target_os = "linux")]
+fn spawn_editor_from_memory(png: Vec<u8>) {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let child = std::env::current_exe().and_then(|exe| {
+        Command::new(exe)
+            .args(["--editor", "-"])
+            .stdin(Stdio::piped())
+            .spawn()
+    });
+    match child {
+        Ok(mut child) => {
+            if let Some(mut stdin) = child.stdin.take() {
+                // Em thread própria: o PNG excede o buffer do pipe e a escrita bloqueia.
+                std::thread::spawn(move || {
+                    if let Err(err) = stdin.write_all(&png) {
+                        warn!(error = %err, "failed to send image to editor");
+                    }
+                });
+            }
+        }
+        Err(err) => warn!(error = %err, "failed to spawn --editor process"),
     }
 }
