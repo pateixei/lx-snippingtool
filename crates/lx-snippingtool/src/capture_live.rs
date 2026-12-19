@@ -1,6 +1,6 @@
 //! Módulo: `capture_live`
 //! Objetivos: Seleção retangular experimental sobre o desktop ao vivo no GNOME Wayland (`--timing live`), em superfície Wayland nativa (`xdg-shell`, ARGB8888), aceitando apenas um quadro do `ScreenCast` comprovadamente sem o seletor; `--prototype-live` imprime a medição. A captura padrão continua congelada.
-//! Principais itens: `capture`, `run`, `App`, `Shared`, `Report`, `contamination`, `unchanged_fraction`, `blackened_fraction`, `locate_marker`, `surface_viewport`
+//! Principais itens: `capture`, `run`, `App`, `Shared`, `Report`, `contamination`, `unchanged_fraction`, `blackened_fraction`, `locate_marker`, `surface_viewport`, `selection_pixels`, `draw_label`
 //! Observação: usa janela maximizada porque o GNOME pinta preto atrás de janelas em tela cheia.
 //! Última alteração: 2026-12-19
 
@@ -236,6 +236,88 @@ fn surface_viewport(size: (u32, u32), marker: Rect, source: PixelSize) -> Rect {
     )
 }
 
+/// Escala da etiqueta de dimensões.
+const GLYPH_SCALE: u32 = 2;
+
+/// Glifos 3x5 dos dígitos e do sinal `x`, uma linha por elemento, bit mais alto à esquerda.
+const GLYPHS: [[u8; 5]; 11] = [
+    [7, 5, 5, 5, 7],
+    [2, 6, 2, 2, 7],
+    [7, 1, 7, 4, 7],
+    [7, 1, 7, 1, 7],
+    [5, 5, 7, 1, 1],
+    [7, 4, 7, 1, 7],
+    [7, 4, 7, 5, 7],
+    [7, 1, 1, 1, 1],
+    [7, 5, 7, 5, 7],
+    [7, 5, 7, 1, 7],
+    [0, 5, 2, 5, 0],
+];
+
+/// Calcula o tamanho que o recorte terá em pixels da fonte, arredondando para fora.
+/// Input: cantos do arrasto em coordenadas lógicas e `scale` | Output: `(largura, altura)`.
+fn selection_pixels(start: Point, end: Point, scale: f32) -> (u32, u32) {
+    let span = |a: f32, b: f32| ((a.max(b) * scale).ceil() - (a.min(b) * scale).floor()) as u32;
+    (span(start.x, end.x), span(start.y, end.y))
+}
+
+/// Pinta um retângulo de uma cor, limitado ao buffer.
+/// Input: buffer BGRA, `size` do buffer, faixas `x` e `y` e `color` | Output: efeito no buffer.
+fn paint(pixels: &mut [u8], size: (u32, u32), x: (u32, u32), y: (u32, u32), color: [u8; 4]) {
+    for row in y.0..y.1.min(size.1) {
+        for column in x.0..x.1.min(size.0) {
+            let start = (row as usize * size.0 as usize + column as usize) * 4;
+            if let Some(pixel) = pixels.get_mut(start..start + 4) {
+                pixel.copy_from_slice(&color);
+            }
+        }
+    }
+}
+
+/// Desenha a etiqueta `LxA` sob o canto inferior direito da seleção, ou acima dele se não couber.
+/// Input: buffer BGRA, tamanho do buffer, `corner` da seleção e `dimensions` | Output: efeito no buffer.
+fn draw_label(pixels: &mut [u8], size: (u32, u32), corner: (u32, u32), dimensions: (u32, u32)) {
+    let text = format!("{}x{}", dimensions.0, dimensions.1);
+    let cell = 4 * GLYPH_SCALE;
+    let pad = 2 * GLYPH_SCALE;
+    let width = text.len() as u32 * cell + 2 * pad - GLYPH_SCALE;
+    let height = 5 * GLYPH_SCALE + 2 * pad;
+    let left = corner
+        .0
+        .saturating_sub(width)
+        .min(size.0.saturating_sub(width));
+    let below = corner.1 + pad;
+    let top = if below + height <= size.1 {
+        below
+    } else {
+        corner.1.saturating_sub(height + pad)
+    };
+    paint(
+        pixels,
+        size,
+        (left, left + width),
+        (top, top + height),
+        [0, 0, 0, 255],
+    );
+    for (index, character) in text.chars().enumerate() {
+        let glyph = character.to_digit(10).map_or(10, |d| d as usize);
+        let x = left + pad + index as u32 * cell;
+        for (row, bits) in (0u32..).zip(GLYPHS[glyph]) {
+            for column in (0..3).filter(|column| bits & (4 >> column) != 0) {
+                let px = x + column * GLYPH_SCALE;
+                let py = top + pad + row * GLYPH_SCALE;
+                paint(
+                    pixels,
+                    size,
+                    (px, px + GLYPH_SCALE),
+                    (py, py + GLYPH_SCALE),
+                    [255; 4],
+                );
+            }
+        }
+    }
+}
+
 /// Gera os pontos de medição em coordenadas lógicas: centro da borda e uma grade interna.
 /// Input: tamanho da superfície | Output: `(borda, interior)`.
 fn sample_points(width: f32, height: f32) -> (Vec<Point>, Vec<Point>) {
@@ -303,6 +385,8 @@ struct App {
     start: Option<Point>,
     /// Posição atual do ponteiro.
     pointer: Point,
+    /// Pixels da fonte por unidade lógica, medido pelo marcador no stream.
+    scale: Option<f32>,
     /// Pede novo desenho.
     dirty: bool,
     /// Seleção confirmada.
@@ -385,6 +469,11 @@ impl App {
                 fill(&mut pixels, width, height, x, (y.1, y.1 + BORDER));
                 fill(&mut pixels, width, height, (x.0, x.0 + BORDER), y);
                 fill(&mut pixels, width, height, (x.1, x.1 + BORDER), y);
+                // Sem a escala medida não se mostra um número que pode estar errado.
+                if let Some(scale) = self.scale {
+                    let dimensions = selection_pixels(start, end, scale);
+                    draw_label(&mut pixels, self.size, (x.1, y.1), dimensions);
+                }
             }
         }
         buffers
@@ -768,6 +857,7 @@ fn select_and_measure(
         buffers: None,
         start: None,
         pointer: Point::new(0.0, 0.0),
+        scale: None,
         dirty: false,
         selection: None,
         cancelled: false,
@@ -777,6 +867,12 @@ fn select_and_measure(
         queue
             .blocking_dispatch(&mut app)
             .map_err(|e| e.to_string())?;
+        if app.start.is_some() && app.scale.is_none() && app.size.0 > 0 {
+            let latest = lock(shared).latest.clone();
+            app.scale = latest
+                .and_then(|frame| locate_marker(&baseline, &frame))
+                .map(|marker| marker.width / app.size.0 as f32);
+        }
         if app.dirty && app.draw(&qh, false)? {
             app.dirty = false;
         }
@@ -1097,5 +1193,31 @@ mod tests {
                 .collect();
             assert!(contamination(&baseline, &during, &border) > 0.99);
         }
+    }
+
+    #[test]
+    fn label_shows_source_pixels_and_stays_on_screen() {
+        let start = Point::new(10.0, 10.0);
+        let end = Point::new(110.0, 60.0);
+        assert_eq!(selection_pixels(start, end, 1.0), (100, 50));
+        assert_eq!(selection_pixels(end, start, 1.5), (150, 75));
+
+        // Linhas dos pixels pintados em uma superfície 100x60, para o texto `12x3`.
+        let painted = |corner| {
+            let mut pixels = vec![0u8; 100 * 60 * 4];
+            draw_label(&mut pixels, (100, 60), corner, (12, 3));
+            pixels
+                .iter()
+                .enumerate()
+                .filter(|(index, value)| index % 4 == 3 && **value != 0)
+                .map(|(index, _)| index / 4 / 100)
+                .collect::<Vec<usize>>()
+        };
+        // Cabe abaixo da seleção.
+        assert_eq!(painted((60, 20)).first(), Some(&24));
+        // Junto ao rodapé, passa para cima do canto.
+        assert!(painted((60, 58)).last().is_some_and(|row| *row < 58));
+        // Junto à direita continua inteira: 4 caracteres ocupam 38x18.
+        assert_eq!(painted((100, 20)).len(), 38 * 18);
     }
 }
