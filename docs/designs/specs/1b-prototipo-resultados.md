@@ -36,3 +36,6 @@ Dimensões durante a seleção: legíveis no monitor do usuário em 2026-12-19.
 Notificação após `--quick` e "Edit" abrindo o editor a partir da memória: testados pelo usuário
 em 2026-12-19, um ciclo. A notificação pelo portal não aparecia no GNOME (`InvalidApp`, app sem
 `.desktop` instalado); o app passou a usar `org.freedesktop.Notifications`.
+
+Atalho `Ctrl+Shift+S` com `--timing live --quick` testado pelo usuário em 2026-12-19: o GNOME
+pediu o compartilhamento da tela na primeira vez e não repetiu na segunda.
