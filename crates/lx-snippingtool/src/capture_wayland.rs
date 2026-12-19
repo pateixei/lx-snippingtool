@@ -1,7 +1,7 @@
 //! Módulo: `capture_wayland`
 //! Objetivos: Capturar quadros e abrir sessões de gravação em Wayland via portal `ScreenCast` (`ashpd`), vinculando fonte/resolução, validando `spa_chunk` do PipeWire e sem fallback `Screenshot`.
-//! Principais itens: `PortalCaptureBackend`, `WaylandSource`, `WaylandSourceBinding`, `WaylandScreencastSession`, `capture_desktop_with_binding`, `open_screencast_session_for`, `query_wayland_outputs`, `trim_transparent_border`
-//! Última alteração: 2026-11-19
+//! Principais itens: `PortalCaptureBackend`, `WaylandSource`, `WaylandSourceBinding`, `WaylandScreencastSession`, `capture_desktop_with_binding`, `open_screencast_session_for`, `query_wayland_outputs`, `screen_format_pod`, `trim_transparent_border`
+//! Última alteração: 2026-12-19
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -214,7 +214,7 @@ impl WaylandScreencastSession {
 
 /// Abre uma sessão ScreenCast no portal Wayland configurando tipo de origem e modo de cursor.
 /// Input: `source_type` (`SourceType`), `cursor_mode` (`CursorMode`) | Output: `Result<WaylandScreencastSession, PlatformError>`
-async fn open_screencast_session_with_options(
+pub(crate) async fn open_screencast_session_with_options(
     source_type: SourceType,
     cursor_mode: CursorMode,
 ) -> Result<WaylandScreencastSession, PlatformError> {
@@ -601,6 +601,42 @@ fn grab_single_pipewire_frame(
             PlatformError::CaptureFailed(format!("PipeWire listener register failed: {err}"))
         })?;
 
+    let pod_bytes = screen_format_pod(prefer_alpha)?;
+    let mut params = [Pod::from_bytes(&pod_bytes)
+        .ok_or_else(|| PlatformError::CaptureFailed("invalid SPA format pod bytes".to_string()))?];
+
+    stream
+        .connect(
+            spa::utils::Direction::Input,
+            Some(node_id),
+            pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::MAP_BUFFERS,
+            &mut params,
+        )
+        .map_err(|err| {
+            PlatformError::CaptureFailed(format!("PipeWire stream connect failed: {err}"))
+        })?;
+
+    mainloop.run();
+
+    if let Ok(mut guard) = captured_ref.lock() {
+        if let Some(frame) = guard.take() {
+            return Ok(frame);
+        }
+    }
+    if let Ok(mut err_guard) = error_ref.lock() {
+        if let Some(err) = err_guard.take() {
+            return Err(PlatformError::CaptureFailed(err));
+        }
+    }
+    Err(PlatformError::CaptureFailed(
+        "timed out waiting for PipeWire ScreenCast frame (PipeWire support may be unavailable)"
+            .to_string(),
+    ))
+}
+
+/// Serializa o pod SPA com os formatos de vídeo aceitos pelos consumidores de tela.
+/// Input: `prefer_alpha` (prioriza formatos com canal alfa) | Output: bytes do pod ou `PlatformError`.
+pub(crate) fn screen_format_pod(prefer_alpha: bool) -> Result<Vec<u8>, PlatformError> {
     let obj = if prefer_alpha {
         spa::pod::object!(
             spa::utils::SpaTypes::ObjectParamFormat,
@@ -715,42 +751,13 @@ fn grab_single_pipewire_frame(
     .map_err(|err| PlatformError::CaptureFailed(format!("SPA pod serialize failed: {err}")))?
     .0
     .into_inner();
-    let mut params = [Pod::from_bytes(&pod_bytes)
-        .ok_or_else(|| PlatformError::CaptureFailed("invalid SPA format pod bytes".to_string()))?];
-
-    stream
-        .connect(
-            spa::utils::Direction::Input,
-            Some(node_id),
-            pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::MAP_BUFFERS,
-            &mut params,
-        )
-        .map_err(|err| {
-            PlatformError::CaptureFailed(format!("PipeWire stream connect failed: {err}"))
-        })?;
-
-    mainloop.run();
-
-    if let Ok(mut guard) = captured_ref.lock() {
-        if let Some(frame) = guard.take() {
-            return Ok(frame);
-        }
-    }
-    if let Ok(mut err_guard) = error_ref.lock() {
-        if let Some(err) = err_guard.take() {
-            return Err(PlatformError::CaptureFailed(err));
-        }
-    }
-    Err(PlatformError::CaptureFailed(
-        "timed out waiting for PipeWire ScreenCast frame (PipeWire support may be unavailable)"
-            .to_string(),
-    ))
+    Ok(pod_bytes)
 }
 
 /// Valida o contrato de `spa_chunk` (`DataType`, flags, `offset`, `size`, `stride` e limites) antes de alocar e converter para RGBA8.
 /// Input: formato, bytes mapeados, sinalizadores de erro, `chunk_offset`, `chunk_size`, `stride`, `width` e `height` | Output: `Result<Vec<u8>, String>`.
 #[allow(clippy::too_many_arguments)]
-fn extract_and_convert_spa_frame(
+pub(crate) fn extract_and_convert_spa_frame(
     fmt: VideoFormat,
     mapped: &[u8],
     data_type_invalid: bool,

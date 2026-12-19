@@ -1,7 +1,7 @@
 //! Módulo: `capture_x11`
 //! Objetivos: Capturar a área de trabalho e enumerar janelas e monitores no servidor X11 via `memfd_create`+XShm, GetImage, RandR e `_NET_CLIENT_LIST`.
 //! Principais itens: `X11WindowBounds`, `X11CaptureBackend`, `list_x11_windows`, `query_x11_window_size`, `capture_via_shm` e `query_randr_outputs`.
-//! Última alteração: 2026-11-20
+//! Última alteração: 2026-12-19
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -240,7 +240,7 @@ fn capture_via_shm(
 
 /// Cria buffer de memória anônimo via `memfd_create` com `MFD_CLOEXEC` e tamanho `byte_len`.
 /// Input: tamanho `byte_len` em bytes | Output: `Result<File, PlatformError>` sem entrada no sistema de arquivos.
-fn create_anonymous_shm_file(byte_len: usize) -> Result<File, PlatformError> {
+pub(crate) fn create_anonymous_shm_file(byte_len: usize) -> Result<File, PlatformError> {
     let raw_fd = unsafe { libc::memfd_create(c"lx-snip-shm".as_ptr(), libc::MFD_CLOEXEC) };
     if raw_fd < 0 {
         return Err(PlatformError::CaptureFailed(format!(

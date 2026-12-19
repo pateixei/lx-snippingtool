@@ -1,7 +1,7 @@
 //! Módulo: `main`
 //! Objetivos: Ponto de entrada do binário `lx-snippingtool`, gerenciando parsing de CLI, trava de instância única, despacho entre runners (`iced::daemon` no X11/GNOME/Windows e `iced_layershell` no KDE/wlroots), integração opcional com GTK4/Libadwaita no Linux, bandeja/atalho global (`--tray`), abertura de pasta salva e manutenção de clipboard/notificação pós-saída.
 //! Principais itens: `Cli`, `AppPhase`, `AppMessage`, `AppCore`, `IcedApp`, `LayerShellApp` (Linux), `open_saved_folder` e `main`
-//! Última alteração: 2026-11-20
+//! Última alteração: 2026-12-19
 
 #![cfg_attr(
     all(target_os = "windows", not(debug_assertions)),
@@ -18,6 +18,8 @@ mod clipboard;
 mod editor;
 mod history_view;
 mod icons;
+#[cfg(target_os = "linux")]
+mod live_prototype;
 mod native_ui;
 mod notification;
 mod overlay;
@@ -128,6 +130,10 @@ struct Cli {
     /// Register Ctrl+Shift+S global shortcut (gsettings on GNOME, Windows Run tray startup on Windows) and exit.
     #[arg(long)]
     install_shortcut: bool,
+
+    /// Run the experimental live-selection prototype on Wayland and exit.
+    #[arg(long, hide = true)]
+    prototype_live: bool,
 }
 
 /// Trabalho pendente de cópia para a área de transferência executado imediatamente após o loop UI encerrar.
@@ -2830,6 +2836,15 @@ fn main() {
 
     init_telemetry();
     let cli = Cli::parse();
+
+    #[cfg(target_os = "linux")]
+    if cli.prototype_live {
+        if let Err(err) = live_prototype::run(&PathBuf::from("target/prototype-live")) {
+            eprintln!("Protótipo ao vivo: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
 
     if cli.install_shortcut {
         #[cfg(target_os = "linux")]

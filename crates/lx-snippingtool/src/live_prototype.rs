@@ -1,0 +1,905 @@
+//! Módulo: `live_prototype`
+//! Objetivos: Protótipo experimental da entrega 1B: seletor transparente sobre o desktop ao vivo em uma superfície Wayland nativa (`xdg-shell`, ARGB8888), com medição de quantos quadros do `ScreenCast` ainda contêm o seletor depois da confirmação. Não altera a captura padrão.
+//! Principais itens: `run`, `App`, `Shared`, `Report`, `contamination`, `unchanged_fraction`
+//! Última alteração: 2026-12-19
+
+use std::fs::{self, File};
+use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::fs::FileExt;
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use ashpd::desktop::screencast::{CursorMode, SourceType};
+use lx_snip_core::export::{encode_rgba, ExportFormat};
+use lx_snip_core::geometry::{PixelSize, ViewportTransform};
+use lx_snip_core::platform::CapturedImage;
+use lx_snip_core::scene::{Point, Rect};
+use pipewire as pw;
+use pw::spa;
+use spa::pod::Pod;
+use wayland_client::globals::{registry_queue_init, GlobalListContents};
+use wayland_client::protocol::{
+    wl_buffer, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool,
+    wl_surface,
+};
+use wayland_client::{delegate_noop, Connection, Dispatch, QueueHandle, WEnum};
+use wayland_protocols::wp::presentation_time::client::{wp_presentation, wp_presentation_feedback};
+use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+
+use crate::capture_wayland::{
+    extract_and_convert_spa_frame, open_screencast_session_with_options, screen_format_pod,
+};
+use crate::capture_x11::create_anonymous_shm_file;
+
+/// Cor do seletor em BGRA pré-multiplicado, como o `wl_shm` `Argb8888` espera em little-endian.
+const MARKER_BGRA: [u8; 4] = [255, 0, 255, 255];
+/// A mesma cor nos quadros RGBA do `ScreenCast`.
+const MARKER_RGB: [u8; 3] = [255, 0, 255];
+/// Espessura da borda marcadora em pixels lógicos.
+const BORDER: u32 = 12;
+/// Contaminação abaixo da qual um quadro é considerado sem o seletor.
+const CLEAN_LIMIT: f32 = 0.02;
+/// Tempo de observação depois da confirmação.
+const OBSERVE: Duration = Duration::from_millis(2000);
+
+/// Quadro RGBA recebido do `ScreenCast`.
+/// Armazena: `rgba`, `width` e `height` | Principais métodos: `pixel`.
+#[derive(Debug, Clone)]
+struct Frame {
+    /// Pixels RGBA8.
+    rgba: Vec<u8>,
+    /// Largura em pixels.
+    width: u32,
+    /// Altura em pixels.
+    height: u32,
+}
+
+impl Frame {
+    /// Lê a cor de um ponto, limitada às bordas do quadro.
+    /// Input: `point` em pixels da fonte | Output: canais RGB.
+    fn pixel(&self, point: Point) -> [u8; 3] {
+        let x = (point.x.max(0.0) as u32).min(self.width.saturating_sub(1));
+        let y = (point.y.max(0.0) as u32).min(self.height.saturating_sub(1));
+        let start = (y as usize * self.width as usize + x as usize) * 4;
+        match self.rgba.get(start..start + 3) {
+            Some([r, g, b]) => [*r, *g, *b],
+            _ => [0; 3],
+        }
+    }
+}
+
+/// Medição de um quadro observado depois da confirmação.
+/// Armazena: `millis` e `contamination` | Principais métodos: nenhum (tipo de dados).
+#[derive(Debug, Clone, Copy)]
+struct Sample {
+    /// Milissegundos desde a confirmação da seleção.
+    millis: u128,
+    /// Parcela estimada do seletor misturada na borda da tela (0 a 1).
+    contamination: f32,
+}
+
+/// Estado trocado entre a thread do `PipeWire` e a do seletor.
+/// Armazena: `latest`, `baseline`, `border`, `armed`, `samples`, `clean`, `presented`, `quit` e `error` | Principais métodos: `observe`.
+#[derive(Debug, Default)]
+struct Shared {
+    /// Último quadro recebido.
+    latest: Option<Arc<Frame>>,
+    /// Quadro anterior à abertura do seletor.
+    baseline: Option<Arc<Frame>>,
+    /// Pontos da borda marcadora em pixels da fonte.
+    border: Vec<Point>,
+    /// Instante da confirmação da seleção.
+    armed: Option<Instant>,
+    /// Medições posteriores à confirmação.
+    samples: Vec<Sample>,
+    /// Primeiro quadro limpo recebido depois da apresentação da superfície transparente.
+    clean: Option<(u128, Arc<Frame>)>,
+    /// Instante em que o compositor confirmou a superfície transparente.
+    presented: Option<u128>,
+    /// Pede o encerramento da thread do `PipeWire`.
+    quit: bool,
+    /// Último erro de quadro ou conexão.
+    error: Option<String>,
+}
+
+impl Shared {
+    /// Registra um quadro novo e, se armado, mede a contaminação.
+    /// Input: `frame` recebido | Output: efeito nos campos `latest`, `samples` e `clean`.
+    fn observe(&mut self, frame: Frame) {
+        let frame = Arc::new(frame);
+        if let (Some(armed), Some(baseline)) = (self.armed, self.baseline.clone()) {
+            let millis = armed.elapsed().as_millis();
+            let value = contamination(&baseline, &frame, &self.border);
+            self.samples.push(Sample {
+                millis,
+                contamination: value,
+            });
+            if self.presented.is_some() && self.clean.is_none() && value < CLEAN_LIMIT {
+                self.clean = Some((millis, frame.clone()));
+            }
+        }
+        self.latest = Some(frame);
+    }
+}
+
+/// Acessa o estado compartilhado mesmo que outra thread tenha entrado em pânico.
+/// Input: `shared` | Output: guarda do mutex.
+fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
+    shared
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Estima quanto da cor do seletor está misturada nos pontos, comparando com o quadro anterior.
+/// Input: `baseline`, `frame` e `points` | Output: média de 0 (sem seletor) a 1 (seletor opaco).
+fn contamination(baseline: &Frame, frame: &Frame, points: &[Point]) -> f32 {
+    let mut total = 0.0;
+    let mut count = 0u32;
+    for point in points {
+        let before = baseline.pixel(*point);
+        let now = frame.pixel(*point);
+        let mut dot = 0.0;
+        let mut length = 0.0;
+        for channel in 0..3 {
+            let toward = f32::from(MARKER_RGB[channel]) - f32::from(before[channel]);
+            dot += (f32::from(now[channel]) - f32::from(before[channel])) * toward;
+            length += toward * toward;
+        }
+        // Onde o desktop já tem a cor do marcador não há o que medir.
+        if length > 1000.0 {
+            total += (dot / length).clamp(0.0, 1.0);
+            count += 1;
+        }
+    }
+    if count == 0 {
+        0.0
+    } else {
+        total / count as f32
+    }
+}
+
+/// Mede quantos pontos continuam com a mesma cor, para saber se o desktop aparece através do seletor.
+/// Input: `baseline`, `frame` e `points` | Output: fração de 0 a 1.
+fn unchanged_fraction(baseline: &Frame, frame: &Frame, points: &[Point]) -> f32 {
+    let same = points
+        .iter()
+        .filter(|point| {
+            let a = baseline.pixel(**point);
+            let b = frame.pixel(**point);
+            a.iter().zip(b).all(|(x, y)| x.abs_diff(y) <= 24)
+        })
+        .count();
+    same as f32 / points.len().max(1) as f32
+}
+
+/// Gera os pontos de medição em coordenadas lógicas: centro da borda e uma grade interna.
+/// Input: tamanho da superfície | Output: `(borda, interior)`.
+fn sample_points(width: f32, height: f32) -> (Vec<Point>, Vec<Point>) {
+    let inset = BORDER as f32 / 2.0;
+    let mut border = Vec::new();
+    for step in 1..64 {
+        let f = step as f32 / 64.0;
+        border.push(Point::new(width * f, inset));
+        border.push(Point::new(width * f, height - inset));
+        border.push(Point::new(inset, height * f));
+        border.push(Point::new(width - inset, height * f));
+    }
+    let mut inner = Vec::new();
+    for row in 3..18 {
+        for column in 3..18 {
+            inner.push(Point::new(
+                width * column as f32 / 20.0,
+                height * row as f32 / 20.0,
+            ));
+        }
+    }
+    (border, inner)
+}
+
+/// Pinta um retângulo opaco da cor marcadora, limitado ao buffer.
+/// Input: buffer BGRA, largura, altura e retângulo `[x0, x1) × [y0, y1)` | Output: efeito no buffer.
+fn fill(pixels: &mut [u8], width: u32, height: u32, x: (u32, u32), y: (u32, u32)) {
+    for row in y.0..y.1.min(height) {
+        for column in x.0..x.1.min(width) {
+            let start = (row as usize * width as usize + column as usize) * 4;
+            if let Some(pixel) = pixels.get_mut(start..start + 4) {
+                pixel.copy_from_slice(&MARKER_BGRA);
+            }
+        }
+    }
+}
+
+/// Buffers `wl_shm` de uma geometria.
+/// Armazena: `file`, `buffers`, `busy` e dimensões | Principais métodos: nenhum (recursos do `App`).
+struct Buffers {
+    /// Memória compartilhada anônima dos dois buffers.
+    file: File,
+    /// Buffers alternados.
+    buffers: Vec<wl_buffer::WlBuffer>,
+    /// Indica os buffers ainda em uso pelo compositor.
+    busy: [bool; 2],
+    /// Largura em pixels.
+    width: u32,
+    /// Altura em pixels.
+    height: u32,
+}
+
+/// Estado do seletor nativo.
+/// Armazena: objetos Wayland, tamanho, gesto e sinais de saída | Principais métodos: `draw`.
+struct App {
+    /// Superfície do seletor.
+    surface: wl_surface::WlSurface,
+    /// Memória compartilhada do compositor.
+    shm: wl_shm::WlShm,
+    /// Tamanho configurado pelo compositor.
+    size: (u32, u32),
+    /// Buffers da geometria atual.
+    buffers: Option<Buffers>,
+    /// Início do arrasto.
+    start: Option<Point>,
+    /// Posição atual do ponteiro.
+    pointer: Point,
+    /// Pede novo desenho.
+    dirty: bool,
+    /// Seleção confirmada.
+    selection: Option<Rect>,
+    /// Cancelamento pedido ou janela fechada.
+    cancelled: bool,
+    /// Resposta do compositor sobre o último commit com acompanhamento.
+    presented: Option<bool>,
+}
+
+impl App {
+    /// Desenha a borda e a seleção, ou um quadro totalmente transparente, e faz o commit.
+    /// Input: `qh` e `clear` (só transparência) | Output: `true` se houve commit.
+    fn draw(&mut self, qh: &QueueHandle<Self>, clear: bool) -> Result<bool, String> {
+        let (width, height) = self.size;
+        if width == 0 || height == 0 {
+            return Ok(false);
+        }
+        let frame_len = width as usize * height as usize * 4;
+        if self
+            .buffers
+            .as_ref()
+            .is_none_or(|b| (b.width, b.height) != self.size)
+        {
+            let file = create_anonymous_shm_file(frame_len * 2).map_err(|e| e.to_string())?;
+            let pool_len = i32::try_from(frame_len * 2).map_err(|e| e.to_string())?;
+            let pool = self.shm.create_pool(file.as_fd(), pool_len, qh, ());
+            let buffers = (0..2)
+                .map(|index| {
+                    pool.create_buffer(
+                        (frame_len * index) as i32,
+                        width as i32,
+                        height as i32,
+                        width as i32 * 4,
+                        wl_shm::Format::Argb8888,
+                        qh,
+                        index,
+                    )
+                })
+                .collect();
+            pool.destroy();
+            self.buffers = Some(Buffers {
+                file,
+                buffers,
+                busy: [false; 2],
+                width,
+                height,
+            });
+        }
+        let Some(buffers) = self.buffers.as_mut() else {
+            return Ok(false);
+        };
+        let Some(index) = buffers.busy.iter().position(|busy| !busy) else {
+            return Ok(false);
+        };
+        let mut pixels = vec![0u8; frame_len];
+        if !clear {
+            let edge = BORDER;
+            fill(&mut pixels, width, height, (0, width), (0, edge));
+            fill(
+                &mut pixels,
+                width,
+                height,
+                (0, width),
+                (height - edge, height),
+            );
+            fill(&mut pixels, width, height, (0, edge), (0, height));
+            fill(
+                &mut pixels,
+                width,
+                height,
+                (width - edge, width),
+                (0, height),
+            );
+            if let Some(start) = self.start {
+                let end = self.pointer;
+                let x = (start.x.min(end.x) as u32, start.x.max(end.x) as u32);
+                let y = (start.y.min(end.y) as u32, start.y.max(end.y) as u32);
+                fill(&mut pixels, width, height, x, (y.0, y.0 + 3));
+                fill(&mut pixels, width, height, x, (y.1, y.1 + 3));
+                fill(&mut pixels, width, height, (x.0, x.0 + 3), y);
+                fill(&mut pixels, width, height, (x.1, x.1 + 3), y);
+            }
+        }
+        buffers
+            .file
+            .write_all_at(&pixels, (frame_len * index) as u64)
+            .map_err(|e| e.to_string())?;
+        buffers.busy[index] = true;
+        self.surface.attach(Some(&buffers.buffers[index]), 0, 0);
+        self.surface
+            .damage_buffer(0, 0, width as i32, height as i32);
+        self.surface.commit();
+        Ok(true)
+    }
+}
+
+impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for App {
+    /// Ignora mudanças no registro durante o protótipo.
+    /// Input: evento do registro | Output: nenhum.
+    fn event(
+        _: &mut Self,
+        _: &wl_registry::WlRegistry,
+        _: wl_registry::Event,
+        _: &GlobalListContents,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+delegate_noop!(App: ignore wl_compositor::WlCompositor);
+delegate_noop!(App: ignore wl_shm::WlShm);
+delegate_noop!(App: ignore wl_shm_pool::WlShmPool);
+delegate_noop!(App: ignore wl_surface::WlSurface);
+delegate_noop!(App: ignore wp_presentation::WpPresentation);
+
+impl Dispatch<wl_buffer::WlBuffer, usize> for App {
+    /// Libera o buffer devolvido pelo compositor.
+    /// Input: `Release` e índice | Output: atualiza `busy`.
+    fn event(
+        state: &mut Self,
+        buffer: &wl_buffer::WlBuffer,
+        event: wl_buffer::Event,
+        index: &usize,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let (wl_buffer::Event::Release, Some(buffers)) = (event, state.buffers.as_mut()) {
+            if buffers.buffers.get(*index) == Some(buffer) {
+                buffers.busy[*index] = false;
+            }
+        }
+    }
+}
+
+impl Dispatch<xdg_wm_base::XdgWmBase, ()> for App {
+    /// Responde ao `ping` do compositor.
+    /// Input: evento `Ping` | Output: envia `pong`.
+    fn event(
+        _: &mut Self,
+        base: &xdg_wm_base::XdgWmBase,
+        event: xdg_wm_base::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_wm_base::Event::Ping { serial } = event {
+            base.pong(serial);
+        }
+    }
+}
+
+impl Dispatch<xdg_surface::XdgSurface, ()> for App {
+    /// Confirma a configuração e pede o desenho.
+    /// Input: evento `Configure` | Output: marca `dirty`.
+    fn event(
+        state: &mut Self,
+        surface: &xdg_surface::XdgSurface,
+        event: xdg_surface::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_surface::Event::Configure { serial } = event {
+            surface.ack_configure(serial);
+            state.dirty = true;
+        }
+    }
+}
+
+impl Dispatch<xdg_toplevel::XdgToplevel, ()> for App {
+    /// Guarda o tamanho escolhido pelo compositor e o pedido de fechamento.
+    /// Input: eventos da janela | Output: atualiza `size` e `cancelled`.
+    fn event(
+        state: &mut Self,
+        _: &xdg_toplevel::XdgToplevel,
+        event: xdg_toplevel::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            xdg_toplevel::Event::Configure { width, height, .. } if width > 0 && height > 0 => {
+                state.size = (width as u32, height as u32);
+            }
+            xdg_toplevel::Event::Close => state.cancelled = true,
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_seat::WlSeat, ()> for App {
+    /// Obtém ponteiro e teclado quando anunciados.
+    /// Input: capacidades do assento | Output: cria os objetos de entrada.
+    fn event(
+        _: &mut Self,
+        seat: &wl_seat::WlSeat,
+        event: wl_seat::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_seat::Event::Capabilities {
+            capabilities: WEnum::Value(capabilities),
+        } = event
+        {
+            if capabilities.contains(wl_seat::Capability::Pointer) {
+                seat.get_pointer(qh, ());
+            }
+            if capabilities.contains(wl_seat::Capability::Keyboard) {
+                seat.get_keyboard(qh, ());
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_pointer::WlPointer, ()> for App {
+    /// Conduz o arrasto da seleção; o botão direito cancela.
+    /// Input: eventos do ponteiro | Output: atualiza gesto, seleção e `dirty`.
+    fn event(
+        state: &mut Self,
+        _: &wl_pointer::WlPointer,
+        event: wl_pointer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_pointer::Event::Enter {
+                surface_x,
+                surface_y,
+                ..
+            }
+            | wl_pointer::Event::Motion {
+                surface_x,
+                surface_y,
+                ..
+            } => {
+                state.pointer = Point::new(surface_x as f32, surface_y as f32);
+                state.dirty |= state.start.is_some();
+            }
+            wl_pointer::Event::Button {
+                button,
+                state: WEnum::Value(action),
+                ..
+            } => {
+                // 0x110 é o botão esquerdo e 0x111 o direito (códigos evdev).
+                if button == 0x111 {
+                    state.cancelled = true;
+                } else if button == 0x110 && action == wl_pointer::ButtonState::Pressed {
+                    state.start = Some(state.pointer);
+                    state.dirty = true;
+                } else if button == 0x110 {
+                    if let Some(start) = state.start {
+                        let end = state.pointer;
+                        let rect = Rect::new(start.x, start.y, end.x - start.x, end.y - start.y)
+                            .normalized();
+                        if rect.width >= 2.0 && rect.height >= 2.0 {
+                            state.selection = Some(rect);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
+    /// Cancela com `Esc`.
+    /// Input: eventos do teclado | Output: atualiza `cancelled`.
+    fn event(
+        state: &mut Self,
+        _: &wl_keyboard::WlKeyboard,
+        event: wl_keyboard::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        // Tecla 1 no evdev é `Esc`.
+        if let wl_keyboard::Event::Key { key: 1, .. } = event {
+            state.cancelled = true;
+        }
+    }
+}
+
+impl Dispatch<wp_presentation_feedback::WpPresentationFeedback, ()> for App {
+    /// Registra se o compositor apresentou o commit acompanhado.
+    /// Input: evento de apresentação | Output: atualiza `presented`.
+    fn event(
+        state: &mut Self,
+        _: &wp_presentation_feedback::WpPresentationFeedback,
+        event: wp_presentation_feedback::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wp_presentation_feedback::Event::Presented { .. } => state.presented = Some(true),
+            wp_presentation_feedback::Event::Discarded => state.presented = Some(false),
+            _ => {}
+        }
+    }
+}
+
+/// Consome o stream do portal, entregando cada quadro válido ao estado compartilhado.
+/// Input: descritor do `PipeWire`, nó e `shared` | Output: `Ok(())` ao receber `quit`.
+fn stream_frames(fd: OwnedFd, node_id: u32, shared: Arc<Mutex<Shared>>) -> Result<(), String> {
+    pw::init();
+    let mainloop = pw::main_loop::MainLoop::new(None).map_err(|e| e.to_string())?;
+    let context = pw::context::Context::new(&mainloop).map_err(|e| e.to_string())?;
+    let core = context.connect_fd(fd, None).map_err(|e| e.to_string())?;
+    let stream = pw::stream::Stream::new(
+        &core,
+        "lx-snippingtool-live-prototype",
+        pw::properties::properties! {
+            *pw::keys::MEDIA_TYPE => "Video",
+            *pw::keys::MEDIA_CATEGORY => "Capture",
+            *pw::keys::MEDIA_ROLE => "Screen",
+        },
+    )
+    .map_err(|e| e.to_string())?;
+
+    let weak = mainloop.downgrade();
+    let watched = shared.clone();
+    let timer = mainloop.loop_().add_timer(move |_| {
+        if lock(&watched).quit {
+            if let Some(mainloop) = weak.upgrade() {
+                mainloop.quit();
+            }
+        }
+    });
+    let _ = timer.update_timer(
+        Some(Duration::from_millis(20)),
+        Some(Duration::from_millis(20)),
+    );
+
+    let _listener = stream
+        .add_local_listener_with_user_data(None::<spa::param::video::VideoInfoRaw>)
+        .param_changed(|_, format, id, param| {
+            let Some(param) = param else { return };
+            if id != spa::param::ParamType::Format.as_raw() {
+                return;
+            }
+            let mut info = spa::param::video::VideoInfoRaw::new();
+            if info.parse(param).is_ok() {
+                *format = Some(info);
+            }
+        })
+        .process(move |stream, format| {
+            let (Some(mut buffer), Some(format)) = (stream.dequeue_buffer(), *format) else {
+                return;
+            };
+            let Some(data) = buffer.datas_mut().first_mut() else {
+                return;
+            };
+            let invalid = data.type_() == spa::buffer::DataType::Invalid;
+            let chunk = data.chunk();
+            let corrupted = chunk.flags().contains(spa::buffer::ChunkFlags::CORRUPTED);
+            let (offset, size, stride) = (chunk.offset(), chunk.size(), chunk.stride());
+            let Some(mapped) = data.data() else { return };
+            let (width, height) = (format.size().width, format.size().height);
+            let converted = extract_and_convert_spa_frame(
+                format.format(),
+                mapped,
+                invalid,
+                corrupted,
+                offset,
+                size,
+                stride,
+                width,
+                height,
+            );
+            let mut state = lock(&shared);
+            match converted {
+                Ok(rgba) => state.observe(Frame {
+                    rgba,
+                    width,
+                    height,
+                }),
+                Err(err) => state.error = Some(err),
+            }
+        })
+        .register()
+        .map_err(|e| e.to_string())?;
+
+    let bytes = screen_format_pod(false).map_err(|e| e.to_string())?;
+    let mut params = [Pod::from_bytes(&bytes).ok_or("pod SPA inválido")?];
+    stream
+        .connect(
+            spa::utils::Direction::Input,
+            Some(node_id),
+            pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::MAP_BUFFERS,
+            &mut params,
+        )
+        .map_err(|e| e.to_string())?;
+    mainloop.run();
+    Ok(())
+}
+
+/// Resultado de um ciclo do protótipo.
+/// Armazena: texto do relatório e o quadro limpo recortado, se houver | Principais métodos: nenhum (tipo de dados).
+struct Report {
+    /// Relatório legível, sem conteúdo da tela.
+    text: String,
+    /// Recorte do primeiro quadro limpo.
+    image: Option<CapturedImage>,
+}
+
+/// Aguarda o primeiro quadro do stream e devolve o mais recente depois de estabilizar.
+/// Input: `shared` | Output: quadro de referência ou erro após 10 s.
+fn wait_baseline(shared: &Mutex<Shared>) -> Result<Arc<Frame>, String> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while lock(shared).latest.is_none() {
+        if Instant::now() > deadline {
+            let detail = lock(shared).error.clone().unwrap_or_default();
+            return Err(format!("nenhum quadro do ScreenCast em 10 s {detail}"));
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    // Deixa a animação de fechamento do diálogo do portal terminar antes da referência.
+    thread::sleep(Duration::from_millis(1200));
+    lock(shared)
+        .latest
+        .clone()
+        .ok_or_else(|| "quadro de referência perdido".to_string())
+}
+
+/// Mostra o seletor, mede a retirada e monta o relatório.
+/// Input: `shared` com o stream ativo | Output: `Report` ou erro.
+fn select_and_measure(shared: &Mutex<Shared>) -> Result<Report, String> {
+    let baseline = wait_baseline(shared)?;
+    let conn = Connection::connect_to_env().map_err(|e| e.to_string())?;
+    let (globals, mut queue) = registry_queue_init::<App>(&conn).map_err(|e| e.to_string())?;
+    let qh = queue.handle();
+    let compositor: wl_compositor::WlCompositor =
+        globals.bind(&qh, 4..=4, ()).map_err(|e| e.to_string())?;
+    let shm: wl_shm::WlShm = globals.bind(&qh, 1..=1, ()).map_err(|e| e.to_string())?;
+    let base: xdg_wm_base::XdgWmBase = globals.bind(&qh, 1..=1, ()).map_err(|e| e.to_string())?;
+    let _seat: wl_seat::WlSeat = globals.bind(&qh, 1..=4, ()).map_err(|e| e.to_string())?;
+    let presentation: wp_presentation::WpPresentation = globals
+        .bind(&qh, 1..=1, ())
+        .map_err(|e| format!("compositor sem wp_presentation: {e}"))?;
+
+    let surface = compositor.create_surface(&qh, ());
+    let shell = base.get_xdg_surface(&surface, &qh, ());
+    let toplevel = shell.get_toplevel(&qh, ());
+    toplevel.set_title("Protótipo de seleção ao vivo".to_string());
+    toplevel.set_fullscreen(None);
+    surface.commit();
+
+    let mut app = App {
+        surface: surface.clone(),
+        shm,
+        size: (0, 0),
+        buffers: None,
+        start: None,
+        pointer: Point::new(0.0, 0.0),
+        dirty: false,
+        selection: None,
+        cancelled: false,
+        presented: None,
+    };
+    while app.selection.is_none() && !app.cancelled {
+        queue
+            .blocking_dispatch(&mut app)
+            .map_err(|e| e.to_string())?;
+        if app.dirty && app.draw(&qh, false)? {
+            app.dirty = false;
+        }
+    }
+    let Some(rect) = app.selection.filter(|_| !app.cancelled) else {
+        return Ok(Report {
+            text: "cancelado pelo usuário; nada foi salvo\n".to_string(),
+            image: None,
+        });
+    };
+
+    let during = lock(shared).latest.clone().ok_or("sem quadro durante")?;
+    let (width, height) = app.size;
+    let transform = ViewportTransform::new(
+        Rect::new(0.0, 0.0, width as f32, height as f32),
+        PixelSize {
+            width: baseline.width,
+            height: baseline.height,
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    let (border, inner) = sample_points(width as f32, height as f32);
+    let border: Vec<Point> = border
+        .iter()
+        .map(|p| transform.local_to_pixel(*p))
+        .collect();
+    let inner: Vec<Point> = inner.iter().map(|p| transform.local_to_pixel(*p)).collect();
+    let visible_marker = contamination(&baseline, &during, &border);
+    let see_through = unchanged_fraction(&baseline, &during, &inner);
+    let region = transform.map_rect(rect).map_err(|e| e.to_string())?;
+
+    {
+        let mut state = lock(shared);
+        state.baseline = Some(baseline.clone());
+        state.border = border;
+        state.armed = Some(Instant::now());
+    }
+    let armed = Instant::now();
+    // Commit transparente com confirmação do compositor antes de destruir a janela.
+    let mut committed = false;
+    while !committed && armed.elapsed() < Duration::from_secs(1) {
+        presentation.feedback(&surface, &qh, ());
+        committed = app.draw(&qh, true)?;
+        if !committed {
+            queue
+                .blocking_dispatch(&mut app)
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    while committed && app.presented.is_none() && armed.elapsed() < Duration::from_secs(1) {
+        queue.roundtrip(&mut app).map_err(|e| e.to_string())?;
+        thread::sleep(Duration::from_millis(2));
+    }
+    if app.presented == Some(true) {
+        lock(shared).presented = Some(armed.elapsed().as_millis());
+    }
+    toplevel.destroy();
+    shell.destroy();
+    surface.destroy();
+    queue.roundtrip(&mut app).map_err(|e| e.to_string())?;
+    thread::sleep(OBSERVE);
+
+    let state = lock(shared);
+    let mut text = format!(
+        "superfície: {width}x{height} lógicos; stream: {}x{} px\n\
+         seleção em pixels: x={} y={} {}x{}\n\
+         durante o seletor: marcador visível {:.0}% (esperado perto de 100%), \
+         desktop inalterado no interior {:.0}% (transparência)\n\
+         apresentação do quadro transparente: {}\n",
+        baseline.width,
+        baseline.height,
+        region.x,
+        region.y,
+        region.width,
+        region.height,
+        visible_marker * 100.0,
+        see_through * 100.0,
+        match state.presented {
+            Some(ms) => format!("confirmada em {ms} ms"),
+            None => "sem confirmação".to_string(),
+        },
+    );
+    let dirty = state
+        .samples
+        .iter()
+        .filter(|s| s.contamination >= CLEAN_LIMIT)
+        .count();
+    let last_dirty = state
+        .samples
+        .iter()
+        .filter(|s| s.contamination >= CLEAN_LIMIT)
+        .map(|s| s.millis)
+        .max();
+    text.push_str(&format!(
+        "quadros após a confirmação: {}; com o seletor: {dirty}; último contaminado: {}\n",
+        state.samples.len(),
+        last_dirty.map_or("nenhum".to_string(), |ms| format!("{ms} ms")),
+    ));
+    for sample in state.samples.iter().take(30) {
+        text.push_str(&format!(
+            "  {:>5} ms  {:>5.1}%\n",
+            sample.millis,
+            sample.contamination * 100.0
+        ));
+    }
+    let image = match &state.clean {
+        Some((ms, frame)) => {
+            text.push_str(&format!("primeiro quadro limpo aceito: {ms} ms\n"));
+            let full = CapturedImage {
+                rgba: frame.rgba.clone(),
+                width: frame.width,
+                height: frame.height,
+                outputs: vec![],
+            };
+            Some(region.extract(&full).map_err(|e| e.to_string())?)
+        }
+        None => {
+            text.push_str("nenhum quadro limpo comprovado; nenhuma imagem salva\n");
+            None
+        }
+    };
+    if visible_marker < 0.8 {
+        text.push_str(
+            "INCONCLUSIVO: o marcador não foi detectado durante o seletor \
+             (outro monitor, escala ou janela fora de tela cheia)\n",
+        );
+    }
+    Ok(Report { text, image })
+}
+
+/// Executa um ciclo do protótipo: autoriza a fonte, seleciona sobre o desktop e mede a retirada.
+/// Input: diretório de saída | Output: grava `relatorio.txt` e `recorte.png` e imprime o relatório.
+pub fn run(out_dir: &Path) -> Result<(), String> {
+    let runtime = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
+    let session = runtime
+        .block_on(open_screencast_session_with_options(
+            SourceType::Monitor,
+            CursorMode::Hidden,
+        ))
+        .map_err(|e| e.to_string())?;
+    let shared = Arc::new(Mutex::new(Shared::default()));
+    let fd = session.pw_fd.try_clone().map_err(|e| e.to_string())?;
+    let node_id = session.node_id;
+    let worker_state = shared.clone();
+    let worker = thread::spawn(move || {
+        if let Err(err) = stream_frames(fd, node_id, worker_state.clone()) {
+            lock(&worker_state).error = Some(err);
+        }
+    });
+
+    let result = select_and_measure(&shared);
+    lock(&shared).quit = true;
+    let _ = worker.join();
+    runtime.block_on(session.close());
+
+    let report = result?;
+    fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
+    let _ = fs::remove_file(out_dir.join("recorte.png"));
+    if let Some(image) = report.image {
+        let png = encode_rgba(&image.rgba, image.width, image.height, ExportFormat::Png)
+            .map_err(|e| e.to_string())?;
+        fs::write(out_dir.join("recorte.png"), png).map_err(|e| e.to_string())?;
+    }
+    fs::write(out_dir.join("relatorio.txt"), &report.text).map_err(|e| e.to_string())?;
+    println!("{}", report.text);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Cria um quadro de uma só cor.
+    /// Input: cor RGB | Output: `Frame` 8x8.
+    fn solid(color: [u8; 3]) -> Frame {
+        Frame {
+            rgba: [color[0], color[1], color[2], 255].repeat(64),
+            width: 8,
+            height: 8,
+        }
+    }
+
+    #[test]
+    fn contamination_tracks_how_much_marker_is_blended() {
+        let points = [Point::new(1.0, 1.0), Point::new(6.0, 6.0)];
+        let base = solid([0, 100, 0]);
+        assert_eq!(contamination(&base, &base, &points), 0.0);
+        assert!(contamination(&base, &solid(MARKER_RGB), &points) > 0.99);
+        let half = contamination(&base, &solid([127, 50, 127]), &points);
+        assert!((half - 0.5).abs() < 0.02);
+        assert_eq!(unchanged_fraction(&base, &base, &points), 1.0);
+        assert_eq!(unchanged_fraction(&base, &solid([9, 9, 9]), &points), 0.0);
+    }
+}
