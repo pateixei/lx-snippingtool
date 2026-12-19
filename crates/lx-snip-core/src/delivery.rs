@@ -2,8 +2,11 @@
 //! Objetivos: Traduzir a origem da captura e as preferências do usuário em uma política de entrega
 //! pura (sem E/S), decidindo o que fazer com a imagem tirada: copiar, editar, notificar,
 //! registrar no histórico ou salvar em disco.
-//! Principais itens: `EntryPoint`, `AfterCapture`, `DeliveryRequest`, `DeliveryPlan` e `resolve`.
+//! Principais itens: `EntryPoint`, `AfterCapture` (com `Serialize`/`Deserialize`), `DeliveryRequest`,
+//! `DeliveryPlan` e `resolve`.
 //! Última alteração: 2026-12-19
+
+use serde::{Deserialize, Serialize};
 
 /// Indica a origem que disparou a captura e define o comportamento padrão de entrega.
 /// Armazena: variantes `Window` (padrão) e `Quick` | Principais métodos: nenhum (tipo de dados).
@@ -18,7 +21,10 @@ pub enum EntryPoint {
 
 /// Representa a escolha explícita do usuário sobre o que fazer após a captura.
 /// Armazena: variantes `Copy`, `Edit` e `CopyEdit` | Principais métodos: nenhum (tipo de dados).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Serializa em TOML com `rename_all = "kebab-case"` (`copy`, `edit` e `copy-edit`),
+/// permitindo gravar e ler a preferência de destino no arquivo de configuração.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum AfterCapture {
     /// Copiar para a área de transferência e encerrar.
     Copy,

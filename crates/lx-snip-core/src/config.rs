@@ -1,12 +1,14 @@
 //! Módulo: `config`
 //! Objetivos: Definir o esquema de configuração da aplicação e garantir leitura e gravação atômica em TOML.
-//! Principais itens: `CaptureMode`, `AppConfig`, `ConfigError`, `default_config_path`, `load_or_default` e `save_atomic`.
-//! Última alteração: 2026-11-19
+//! Principais itens: `CaptureMode`, `AppConfig`, `default_notify`, `ConfigError`, `default_config_path`,
+//! `load_or_default` e `save_atomic`.
+//! Última alteração: 2026-12-19
 
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use crate::delivery::AfterCapture;
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -34,7 +36,11 @@ pub enum CaptureMode {
 }
 
 /// Representa a configuração persistente do usuário armazenada em `config.toml`.
-/// Armazena: `default_mode`, `default_delay_secs`, `auto_copy`, `save_original_to_history` e `history_max_items` | Principais métodos: `Default::default`.
+/// Armazena: `default_mode`, `default_delay_secs`, `auto_copy`, `save_original_to_history`,
+/// `history_max_items`, `after_capture` e `notify` | Principais métodos: `Default::default`.
+///
+/// Arquivos antigos, escritos antes das chaves `after_capture` e `notify`, continuam carregando
+/// com os padrões dos campos, sem alterar as demais preferências.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -48,6 +54,18 @@ pub struct AppConfig {
     pub save_original_to_history: bool,
     /// Quantidade máxima de arquivos PNG mantidos no histórico local.
     pub history_max_items: usize,
+    /// Destino preferido após a captura; `None` mantém o comportamento do ponto de entrada.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_capture: Option<AfterCapture>,
+    /// Notificar após copiar; ausente em arquivos antigos significa `true`.
+    #[serde(default = "default_notify")]
+    pub notify: bool,
+}
+
+/// Valor padrão de `AppConfig::notify`, preservando o comportamento atual de notificar após copiar.
+/// Input: nenhum | Output: `true`.
+fn default_notify() -> bool {
+    true
 }
 
 impl Default for AppConfig {
@@ -60,6 +78,8 @@ impl Default for AppConfig {
             auto_copy: false,
             save_original_to_history: false,
             history_max_items: DEFAULT_HISTORY_MAX_ITEMS,
+            after_capture: None,
+            notify: default_notify(),
         }
     }
 }
@@ -166,6 +186,8 @@ mod tests {
         assert!(!cfg.auto_copy);
         assert!(!cfg.save_original_to_history);
         assert_eq!(cfg.history_max_items, 50);
+        assert_eq!(cfg.after_capture, None);
+        assert!(cfg.notify);
     }
 
     #[test]
@@ -191,6 +213,8 @@ mod tests {
         assert!(!cfg.auto_copy);
         assert!(!cfg.save_original_to_history);
         assert_eq!(cfg.history_max_items, 50);
+        assert_eq!(cfg.after_capture, None);
+        assert!(cfg.notify);
     }
 
     #[test]
@@ -203,6 +227,8 @@ mod tests {
         assert!(cfg.auto_copy);
         assert!(!cfg.save_original_to_history);
         assert_eq!(cfg.history_max_items, 30);
+        assert_eq!(cfg.after_capture, None);
+        assert!(cfg.notify);
     }
 
     #[test]
@@ -215,13 +241,31 @@ mod tests {
             auto_copy: true,
             save_original_to_history: true,
             history_max_items: 25,
+            after_capture: Some(AfterCapture::CopyEdit),
+            notify: false,
         };
 
         save_atomic_to(&cfg, &path).unwrap();
+        let written = fs::read_to_string(&path).unwrap();
         let loaded = load_or_default_from(&path).unwrap();
         let _ = fs::remove_dir_all(&dir);
 
         assert_eq!(loaded, cfg);
+        assert!(written.contains("after_capture = \"copy-edit\""));
+        assert!(written.contains("notify = false"));
+    }
+
+    #[test]
+    fn default_destination_key_is_omitted_when_saved() {
+        let path = temp_path("defaults.toml");
+        save_atomic_to(&AppConfig::default(), &path).unwrap();
+        let written = fs::read_to_string(&path).unwrap();
+        let loaded = load_or_default_from(&path).unwrap();
+        let _ = fs::remove_file(&path);
+
+        assert!(!written.contains("after_capture"));
+        assert!(written.contains("notify = true"));
+        assert_eq!(loaded, AppConfig::default());
     }
 
     #[test]
