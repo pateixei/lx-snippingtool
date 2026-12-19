@@ -1,6 +1,6 @@
 //! Módulo: `main`
 //! Objetivos: Ponto de entrada do binário `lx-snippingtool`, gerenciando parsing de CLI, trava de instância única, despacho entre runners (`iced::daemon` no X11/GNOME/Windows e `iced_layershell` no KDE/wlroots), integração opcional com GTK4/Libadwaita no Linux, bandeja/atalho global (`--tray`), abertura de pasta salva e manutenção de clipboard/notificação pós-saída.
-//! Principais itens: `Cli`, `AppPhase`, `AppMessage`, `AppCore`, `IcedApp`, `LayerShellApp` (Linux), `open_saved_folder` e `main`
+//! Principais itens: `Cli`, `CliTiming`, `resolve_live`, `AppPhase`, `AppMessage`, `AppCore`, `IcedApp`, `LayerShellApp` (Linux), `open_saved_folder` e `main`
 //! Última alteração: 2026-12-19
 
 #![cfg_attr(
@@ -8,6 +8,8 @@
     windows_subsystem = "windows"
 )]
 
+#[cfg(target_os = "linux")]
+mod capture_live;
 #[cfg(target_os = "linux")]
 mod capture_wayland;
 #[cfg(target_os = "windows")]
@@ -18,8 +20,6 @@ mod clipboard;
 mod editor;
 mod history_view;
 mod icons;
-#[cfg(target_os = "linux")]
-mod live_prototype;
 mod native_ui;
 mod notification;
 mod overlay;
@@ -44,6 +44,7 @@ use iced_layershell::reexport::{Anchor, KeyboardInteractivity, Layer};
 use iced_layershell::settings::LayerShellSettings;
 #[cfg(target_os = "linux")]
 use iced_layershell::{to_layer_message, WindowInfoMarker};
+use lx_snip_core::capture::{CaptureTiming, EffectiveTiming, LiveSupport};
 use lx_snip_core::config::{load_or_default, AppConfig, CaptureMode};
 use lx_snip_core::export::{encode_rgba, render_and_export, ExportFormat};
 use lx_snip_core::platform::{
@@ -134,6 +135,62 @@ struct Cli {
     /// Run the experimental live-selection prototype on Wayland and exit.
     #[arg(long, hide = true)]
     prototype_live: bool,
+
+    /// When to take the pixels: auto, frozen, or live (experimental, GNOME Wayland, rect only).
+    #[arg(long, value_enum, default_value = "auto", conflicts_with_all = ["editor", "history"])]
+    timing: CliTiming,
+}
+
+/// Momento da captura aceito na linha de comando.
+/// Armazena: variantes `Auto`, `Live` e `Frozen` | Principais métodos: conversão para `CaptureTiming`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CliTiming {
+    /// Ao vivo só onde já validado; hoje sempre congelado.
+    Auto,
+    /// Pede a seleção ao vivo.
+    Live,
+    /// Congela a imagem antes da seleção.
+    Frozen,
+}
+
+impl From<CliTiming> for CaptureTiming {
+    /// Converte a opção da linha de comando no contrato do núcleo.
+    /// Input: `CliTiming` | Output: `CaptureTiming`.
+    fn from(value: CliTiming) -> Self {
+        match value {
+            CliTiming::Auto => CaptureTiming::Auto,
+            CliTiming::Live => CaptureTiming::Live,
+            CliTiming::Frozen => CaptureTiming::Frozen,
+        }
+    }
+}
+
+/// Decide se a captura será ao vivo, sem nunca trocar de modo em silêncio.
+/// Input: opção, sessão Wayland, nome do desktop, modo e atraso | Output: `Ok(true)` para ao vivo,
+/// `Ok(false)` para congelado ou a explicação de por que o pedido ao vivo não pode ser atendido.
+fn resolve_live(
+    timing: CliTiming,
+    is_wayland: bool,
+    desktop: &str,
+    mode: CaptureMode,
+    delay_secs: u8,
+) -> Result<bool, String> {
+    let support = LiveSupport {
+        supported: is_wayland
+            && desktop.to_ascii_uppercase().contains("GNOME")
+            && mode == CaptureMode::Rect
+            && delay_secs == 0,
+        validated: false,
+    };
+    let decision = CaptureTiming::from(timing).decide(support);
+    if decision.needs_consent {
+        return Err(
+            "a seleção ao vivo exige GNOME Wayland, modo rect e sem atraso; \
+             use --timing frozen"
+                .to_string(),
+        );
+    }
+    Ok(decision.effective == EffectiveTiming::Live)
 }
 
 /// Trabalho pendente de cópia para a área de transferência executado imediatamente após o loop UI encerrar.
@@ -290,7 +347,7 @@ enum AppMessage {
 }
 
 /// Núcleo de estado e lógica compartilhado entre os daemons `IcedApp` e `LayerShellApp`.
-/// Armazena: `phase`, `mode`, `delay_secs`, `config`, `store`, `windows`, `outputs`, `wayland_binding`, `pending_clipboard`, `is_wayland`, `system_dark`, `capture_lock`, `prepared_recording`, `active_recording`, `recording_tray`, `recording_tray_rx`, `native_delay`, `native_bar`, `native_bar_rx`, `native_done`, `native_done_rx`, `native_editor`, `native_editor_rx`, `native_history`, `native_history_rx` | Principais métodos: `new`, `initial_iced_task`, `update_core`, `view_core`, `open_editor_window`, `open_history_window`, `open_error_window`, `current_dark_theme`
+/// Armazena: `phase`, `mode`, `delay_secs`, `config`, `store`, `windows`, `outputs`, `wayland_binding`, `preselected`, `pending_clipboard`, `is_wayland`, `system_dark`, `capture_lock`, `prepared_recording`, `active_recording`, `recording_tray`, `recording_tray_rx`, `native_delay`, `native_bar`, `native_bar_rx`, `native_done`, `native_done_rx`, `native_editor`, `native_editor_rx`, `native_history`, `native_history_rx` | Principais métodos: `new`, `initial_iced_task`, `update_core`, `view_core`, `open_editor_window`, `open_history_window`, `open_error_window`, `current_dark_theme`
 struct AppCore {
     phase: AppPhase,
     mode: CaptureMode,
@@ -300,6 +357,8 @@ struct AppCore {
     windows: HashMap<iced::window::Id, WindowInfo>,
     outputs: Vec<OutputGeometry>,
     wayland_binding: Option<WaylandSourceBinding>,
+    /// Recorte já selecionado ao vivo, entregue na inicialização.
+    preselected: Option<CapturedImage>,
     pending_clipboard: Arc<Mutex<Option<ClipboardJob>>>,
     is_wayland: bool,
     system_dark: bool,
@@ -354,6 +413,7 @@ impl AppCore {
             windows: HashMap::new(),
             outputs: Vec::new(),
             wayland_binding: None,
+            preselected: None,
             pending_clipboard,
             is_wayland,
             system_dark,
@@ -421,6 +481,9 @@ impl AppCore {
             return self.open_history_window();
         }
 
+        if let Some(image) = self.preselected.take() {
+            return self.handle_captured_rgba(image.rgba, image.width, image.height);
+        }
         match &self.phase {
             AppPhase::Capturing => start_capture_task(self.mode, self.is_wayland),
             AppPhase::DelayPill { .. }
@@ -2839,7 +2902,7 @@ fn main() {
 
     #[cfg(target_os = "linux")]
     if cli.prototype_live {
-        if let Err(err) = live_prototype::run(&PathBuf::from("target/prototype-live")) {
+        if let Err(err) = capture_live::run(&PathBuf::from("target/prototype-live")) {
             eprintln!("Protótipo ao vivo: {err}");
             std::process::exit(1);
         }
@@ -2906,6 +2969,34 @@ fn main() {
     #[cfg(not(target_os = "linux"))]
     let is_wayland = false;
 
+    let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+    let live = match resolve_live(cli.timing, is_wayland, &desktop, mode, delay_secs) {
+        Ok(live) => live && is_capture_invocation,
+        Err(err) => {
+            eprintln!("{err}");
+            std::process::exit(2);
+        }
+    };
+    // A seleção ao vivo acontece antes da interface; o recorte segue o fluxo normal.
+    #[cfg(target_os = "linux")]
+    let mut preselected = if live {
+        match capture_live::capture() {
+            Ok(Some(image)) => Some(image),
+            Ok(None) => return,
+            Err(err) => {
+                eprintln!("{err}");
+                std::process::exit(1);
+            }
+        }
+    } else {
+        None
+    };
+    #[cfg(not(target_os = "linux"))]
+    let mut preselected: Option<CapturedImage> = {
+        let _ = live;
+        None
+    };
+
     let system_dark = native_ui::detect_system_dark_theme();
     let initial_phase = if let Some(path) = &cli.editor {
         match EditorState::from_png_file(path) {
@@ -2927,7 +3018,8 @@ fn main() {
 
     #[cfg(target_os = "linux")]
     let ran_layershell = {
-        let use_layershell = is_capture_invocation && should_use_layershell(is_wayland);
+        let use_layershell =
+            preselected.is_none() && is_capture_invocation && should_use_layershell(is_wayland);
         if use_layershell {
             let core = AppCore::new(
                 initial_phase.clone(),
@@ -2972,7 +3064,7 @@ fn main() {
     let ran_layershell = false;
 
     if !ran_layershell {
-        let core = AppCore::new(
+        let mut core = AppCore::new(
             initial_phase,
             mode,
             delay_secs,
@@ -2983,6 +3075,7 @@ fn main() {
             system_dark,
             lock_guard.take(),
         );
+        core.preselected = preselected.take();
         let res = iced::daemon(IcedApp::title, IcedApp::update, IcedApp::view)
             .theme(IcedApp::theme)
             .subscription(IcedApp::subscription)
@@ -3041,6 +3134,18 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_timing_is_explicit_and_never_silently_replaced() {
+        let ok = |timing| resolve_live(timing, true, "ubuntu:GNOME", CaptureMode::Rect, 0);
+        assert_eq!(ok(CliTiming::Live), Ok(true));
+        assert_eq!(ok(CliTiming::Auto), Ok(false));
+        assert_eq!(ok(CliTiming::Frozen), Ok(false));
+        assert!(resolve_live(CliTiming::Live, false, "GNOME", CaptureMode::Rect, 0).is_err());
+        assert!(resolve_live(CliTiming::Live, true, "KDE", CaptureMode::Rect, 0).is_err());
+        assert!(resolve_live(CliTiming::Live, true, "GNOME", CaptureMode::Rect, 3).is_err());
+        assert!(resolve_live(CliTiming::Live, true, "GNOME", CaptureMode::Window, 0).is_err());
+    }
 
     #[test]
     fn cli_parses_modes_and_flags() {

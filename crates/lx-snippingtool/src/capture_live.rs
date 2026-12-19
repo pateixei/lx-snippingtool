@@ -1,6 +1,6 @@
-//! Módulo: `live_prototype`
-//! Objetivos: Protótipo experimental da entrega 1B: seletor transparente sobre o desktop ao vivo em uma superfície Wayland nativa (`xdg-shell`, ARGB8888), com medição de quantos quadros do `ScreenCast` ainda contêm o seletor depois da confirmação. Não altera a captura padrão.
-//! Principais itens: `run`, `App`, `Shared`, `Report`, `contamination`, `unchanged_fraction`, `blackened_fraction`, `locate_marker`, `surface_viewport`
+//! Módulo: `capture_live`
+//! Objetivos: Seleção retangular experimental sobre o desktop ao vivo no GNOME Wayland (`--timing live`), em superfície Wayland nativa (`xdg-shell`, ARGB8888), aceitando apenas um quadro do `ScreenCast` comprovadamente sem o seletor; `--prototype-live` imprime a medição. A captura padrão continua congelada.
+//! Principais itens: `capture`, `run`, `App`, `Shared`, `Report`, `contamination`, `unchanged_fraction`, `blackened_fraction`, `locate_marker`, `surface_viewport`
 //! Observação: usa janela maximizada porque o GNOME pinta preto atrás de janelas em tela cheia.
 //! Última alteração: 2026-12-19
 
@@ -705,17 +705,19 @@ fn stream_frames(fd: OwnedFd, node_id: u32, shared: Arc<Mutex<Shared>>) -> Resul
 }
 
 /// Resultado de um ciclo do protótipo.
-/// Armazena: texto do relatório e o quadro limpo recortado, se houver | Principais métodos: nenhum (tipo de dados).
+/// Armazena: `text`, `image` e `cancelled` | Principais métodos: nenhum (tipo de dados).
 struct Report {
     /// Relatório legível, sem conteúdo da tela.
     text: String,
     /// Recorte do primeiro quadro limpo.
     image: Option<CapturedImage>,
+    /// Indica que o usuário desistiu da seleção.
+    cancelled: bool,
 }
 
 /// Aguarda o primeiro quadro do stream e devolve o mais recente depois de estabilizar.
-/// Input: `shared` | Output: quadro de referência ou erro após 10 s.
-fn wait_baseline(shared: &Mutex<Shared>) -> Result<Arc<Frame>, String> {
+/// Input: `shared` e tempo de acomodação | Output: quadro de referência ou erro após 10 s.
+fn wait_baseline(shared: &Mutex<Shared>, settle: Duration) -> Result<Arc<Frame>, String> {
     let deadline = Instant::now() + Duration::from_secs(10);
     while lock(shared).latest.is_none() {
         if Instant::now() > deadline {
@@ -725,7 +727,7 @@ fn wait_baseline(shared: &Mutex<Shared>) -> Result<Arc<Frame>, String> {
         thread::sleep(Duration::from_millis(20));
     }
     // Deixa a animação de fechamento do diálogo do portal terminar antes da referência.
-    thread::sleep(Duration::from_millis(1200));
+    thread::sleep(settle);
     lock(shared)
         .latest
         .clone()
@@ -733,9 +735,13 @@ fn wait_baseline(shared: &Mutex<Shared>) -> Result<Arc<Frame>, String> {
 }
 
 /// Mostra o seletor, mede a retirada e monta o relatório.
-/// Input: `shared` com o stream ativo | Output: `Report` ou erro.
-fn select_and_measure(shared: &Mutex<Shared>) -> Result<Report, String> {
-    let baseline = wait_baseline(shared)?;
+/// Input: `shared` com o stream ativo, acomodação e se basta o primeiro quadro limpo | Output: `Report` ou erro.
+fn select_and_measure(
+    shared: &Mutex<Shared>,
+    settle: Duration,
+    stop_when_clean: bool,
+) -> Result<Report, String> {
+    let baseline = wait_baseline(shared, settle)?;
     let conn = Connection::connect_to_env().map_err(|e| e.to_string())?;
     let (globals, mut queue) = registry_queue_init::<App>(&conn).map_err(|e| e.to_string())?;
     let qh = queue.handle();
@@ -779,6 +785,7 @@ fn select_and_measure(shared: &Mutex<Shared>) -> Result<Report, String> {
         return Ok(Report {
             text: "cancelado pelo usuário; nada foi salvo\n".to_string(),
             image: None,
+            cancelled: true,
         });
     };
 
@@ -794,6 +801,7 @@ fn select_and_measure(shared: &Mutex<Shared>) -> Result<Report, String> {
                    nada foi salvo\n"
                 .to_string(),
             image: None,
+            cancelled: false,
         });
     };
     let transform = ViewportTransform::new(surface_viewport(app.size, marker, source), source)
@@ -840,7 +848,10 @@ fn select_and_measure(shared: &Mutex<Shared>) -> Result<Report, String> {
     surface.destroy();
     queue.roundtrip(&mut app).map_err(|e| e.to_string())?;
     lock(shared).removed = true;
-    thread::sleep(OBSERVE);
+    let removed_at = Instant::now();
+    while removed_at.elapsed() < OBSERVE && !(stop_when_clean && lock(shared).clean.is_some()) {
+        thread::sleep(Duration::from_millis(10));
+    }
 
     let state = lock(shared);
     let mut text = format!(
@@ -891,7 +902,7 @@ fn select_and_measure(shared: &Mutex<Shared>) -> Result<Report, String> {
             sample.contamination * 100.0
         ));
     }
-    let image = match &state.clean {
+    let mut image = match &state.clean {
         Some((ms, frame)) => {
             text.push_str(&format!("primeiro quadro limpo aceito: {ms} ms\n"));
             let full = CapturedImage {
@@ -912,13 +923,19 @@ fn select_and_measure(shared: &Mutex<Shared>) -> Result<Report, String> {
             "INCONCLUSIVO: o marcador não foi detectado durante o seletor \
              (outro monitor, escala ou janela encoberta)\n",
         );
+        // Sem ver o marcador não há como provar que o quadro está limpo.
+        image = None;
     }
-    Ok(Report { text, image })
+    Ok(Report {
+        text,
+        image,
+        cancelled: false,
+    })
 }
 
-/// Executa um ciclo do protótipo: autoriza a fonte, seleciona sobre o desktop e mede a retirada.
-/// Input: diretório de saída | Output: grava `relatorio.txt` e `recorte.png` e imprime o relatório.
-pub fn run(out_dir: &Path) -> Result<(), String> {
+/// Autoriza a fonte, mantém o stream durante a seleção e encerra a sessão ao terminar.
+/// Input: `quick` (uso pelo app: retorna no primeiro quadro limpo) | Output: `Report` ou erro.
+fn session_cycle(quick: bool) -> Result<Report, String> {
     let runtime = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
     let session = runtime
         .block_on(open_screencast_session_with_options(
@@ -929,6 +946,12 @@ pub fn run(out_dir: &Path) -> Result<(), String> {
     let shared = Arc::new(Mutex::new(Shared::default()));
     let fd = session.pw_fd.try_clone().map_err(|e| e.to_string())?;
     let node_id = session.node_id;
+    // Sem token salvo houve diálogo do portal, cuja animação precisa terminar.
+    let settle = if quick && session.had_saved_token {
+        Duration::from_millis(300)
+    } else {
+        Duration::from_millis(1200)
+    };
     let worker_state = shared.clone();
     let worker = thread::spawn(move || {
         if let Err(err) = stream_frames(fd, node_id, worker_state.clone()) {
@@ -936,12 +959,32 @@ pub fn run(out_dir: &Path) -> Result<(), String> {
         }
     });
 
-    let result = select_and_measure(&shared);
+    let result = select_and_measure(&shared, settle, quick);
     lock(&shared).quit = true;
     let _ = worker.join();
     runtime.block_on(session.close());
+    result
+}
 
-    let report = result?;
+/// Seleciona uma região sobre o desktop ao vivo para o fluxo normal do app.
+/// Input: nenhum | Output: recorte, `None` se cancelado, ou erro sem quadro limpo comprovado.
+pub fn capture() -> Result<Option<CapturedImage>, String> {
+    let report = session_cycle(true)?;
+    if report.cancelled {
+        return Ok(None);
+    }
+    report.image.map(Some).ok_or_else(|| {
+        format!(
+            "não foi possível comprovar um quadro sem o seletor; nada foi capturado.\n{}",
+            report.text
+        )
+    })
+}
+
+/// Executa um ciclo de medição: autoriza a fonte, seleciona sobre o desktop e mede a retirada.
+/// Input: diretório de saída | Output: grava `relatorio.txt` e `recorte.png` e imprime o relatório.
+pub fn run(out_dir: &Path) -> Result<(), String> {
+    let report = session_cycle(false)?;
     fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
     let _ = fs::remove_file(out_dir.join("recorte.png"));
     if let Some(image) = report.image {
