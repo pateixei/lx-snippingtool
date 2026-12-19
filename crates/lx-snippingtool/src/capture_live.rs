@@ -1,6 +1,6 @@
 //! Módulo: `capture_live`
 //! Objetivos: Seleção retangular experimental sobre o desktop ao vivo no GNOME Wayland (`--timing live`), em superfície Wayland nativa (`xdg-shell`, ARGB8888), aceitando apenas um quadro do `ScreenCast` comprovadamente sem o seletor; `--prototype-live` imprime a medição. A captura padrão continua congelada.
-//! Principais itens: `capture`, `run`, `App`, `Shared`, `Report`, `contamination`, `unchanged_fraction`, `blackened_fraction`, `locate_marker`, `surface_viewport`, `selection_pixels`, `draw_label`
+//! Principais itens: `capture`, `run`, `App`, `Shared`, `Report`, `contamination`, `unchanged_fraction`, `blackened_fraction`, `locate_marker`, `surface_viewport`, `selection_pixels`, `draw_outline`, `draw_label`
 //! Observação: usa janela maximizada porque o GNOME pinta preto atrás de janelas em tela cheia.
 //! Última alteração: 2026-12-19
 
@@ -236,6 +236,9 @@ fn surface_viewport(size: (u32, u32), marker: Rect, source: PixelSize) -> Rect {
     )
 }
 
+/// Comprimento de cada traço, e de cada intervalo, do contorno da seleção.
+const DASH: u32 = 3;
+
 /// Escala da etiqueta de dimensões.
 const GLYPH_SCALE: u32 = 2;
 
@@ -271,6 +274,21 @@ fn paint(pixels: &mut [u8], size: (u32, u32), x: (u32, u32), y: (u32, u32), colo
                 pixel.copy_from_slice(&color);
             }
         }
+    }
+}
+
+/// Desenha o contorno branco pontilhado da seleção.
+/// Input: buffer BGRA, tamanho do buffer e faixas `x` e `y` da seleção | Output: efeito no buffer.
+fn draw_outline(pixels: &mut [u8], size: (u32, u32), x: (u32, u32), y: (u32, u32)) {
+    for from in (x.0..=x.1).step_by(2 * DASH as usize) {
+        let dash = (from, (from + DASH).min(x.1 + 1));
+        paint(pixels, size, dash, (y.0, y.0 + 1), [255; 4]);
+        paint(pixels, size, dash, (y.1, y.1 + 1), [255; 4]);
+    }
+    for from in (y.0..=y.1).step_by(2 * DASH as usize) {
+        let dash = (from, (from + DASH).min(y.1 + 1));
+        paint(pixels, size, (x.0, x.0 + 1), dash, [255; 4]);
+        paint(pixels, size, (x.1, x.1 + 1), dash, [255; 4]);
     }
 }
 
@@ -465,10 +483,7 @@ impl App {
                 let end = self.pointer;
                 let x = (start.x.min(end.x) as u32, start.x.max(end.x) as u32);
                 let y = (start.y.min(end.y) as u32, start.y.max(end.y) as u32);
-                fill(&mut pixels, width, height, x, (y.0, y.0 + BORDER));
-                fill(&mut pixels, width, height, x, (y.1, y.1 + BORDER));
-                fill(&mut pixels, width, height, (x.0, x.0 + BORDER), y);
-                fill(&mut pixels, width, height, (x.1, x.1 + BORDER), y);
+                draw_outline(&mut pixels, self.size, x, y);
                 // Sem a escala medida não se mostra um número que pode estar errado.
                 if let Some(scale) = self.scale {
                     let dimensions = selection_pixels(start, end, scale);
@@ -1219,5 +1234,18 @@ mod tests {
         assert!(painted((60, 58)).last().is_some_and(|row| *row < 58));
         // Junto à direita continua inteira: 4 caracteres ocupam 38x18.
         assert_eq!(painted((100, 20)).len(), 38 * 18);
+    }
+
+    #[test]
+    fn selection_outline_is_white_and_dashed() {
+        let mut pixels = vec![0u8; 20 * 20 * 4];
+        draw_outline(&mut pixels, (20, 20), (2, 14), (2, 14));
+        let at = |x: usize, y: usize| pixels[(y * 20 + x) * 4..(y * 20 + x) * 4 + 4].to_vec();
+        assert_eq!(at(2, 2), [255; 4]);
+        assert_eq!(at(4, 2), [255; 4]);
+        assert_eq!(at(5, 2), [0; 4]);
+        assert_eq!(at(8, 14), [255; 4]);
+        assert_eq!(at(14, 8), [255; 4]);
+        assert_eq!(at(8, 8), [0; 4]);
     }
 }
