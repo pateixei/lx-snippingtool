@@ -3212,12 +3212,12 @@ fn main() {
                         });
                     }
                     let memory_edit = (notify && job.offer_memory_edit).then(|| {
-                        let id = notification::new_notification_id();
+                        let sent = Arc::new(std::sync::atomic::AtomicU32::new(0));
                         tokio::spawn(notification::notify_and_listen_for_edit_in_memory(
-                            id.clone(),
+                            sent.clone(),
                             job.png_bytes.clone(),
                         ));
-                        id
+                        sent
                     });
                     if let Err(err) = AutoClipboardBackend::new()
                         .copy_png_and_hold(job.png_bytes)
@@ -3226,8 +3226,9 @@ fn main() {
                         warn!(error = %err, "clipboard holder exited with error");
                     }
                     // Sem o conteúdo em memória, a ação "Edit" não pode continuar oferecida.
-                    if let Some(id) = memory_edit {
-                        notification::withdraw(&id).await;
+                    if let Some(sent) = memory_edit {
+                        notification::withdraw(sent.load(std::sync::atomic::Ordering::SeqCst))
+                            .await;
                     }
                 }
                 #[cfg(not(target_os = "linux"))]

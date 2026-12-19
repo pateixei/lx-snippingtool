@@ -1,10 +1,14 @@
 //! Módulo: `notification`
-//! Objetivos: Enviar notificações desktop pós-cópia (`ashpd` no Linux; WinRT Toast Notification com `AppUserModelID` no Windows 11) e abrir o editor ao clicar em "Edit".
+//! Objetivos: Enviar notificações desktop pós-cópia (`org.freedesktop.Notifications` no Linux; WinRT Toast Notification com `AppUserModelID` no Windows 11) e abrir o editor ao clicar em "Edit".
 //! Principais itens: `notify_and_listen_for_edit`, `notify_and_listen_for_edit_in_memory`, `withdraw` e `spawn_editor` (além de `APP_AUMID` e `ensure_aumid_registered` no Windows).
 //! Última alteração: 2026-12-19
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+#[cfg(target_os = "linux")]
+use std::sync::atomic::{AtomicU32, Ordering};
+#[cfg(target_os = "linux")]
+use std::sync::Arc;
 
 use tracing::{info, warn};
 
@@ -46,8 +50,7 @@ pub fn ensure_aumid_registered() {
 /// Input: `snip_path` do PNG no histórico | Output: futuro que aguarda a ação.
 #[cfg(target_os = "linux")]
 pub async fn notify_and_listen_for_edit(snip_path: PathBuf) {
-    let id = new_notification_id();
-    notify_and_wait(&id, || {
+    notify_and_wait(&AtomicU32::new(0), || {
         info!(path = %snip_path.display(), "notification clicked; launching editor");
         spawn_editor(&snip_path);
     })
@@ -55,79 +58,107 @@ pub async fn notify_and_listen_for_edit(snip_path: PathBuf) {
 }
 
 /// Notifica a cópia de uma captura mantida só em memória; "Edit" envia o PNG ao editor por stdin.
-/// Input: `id` da notificação e `png` | Output: futuro que aguarda a ação, sem criar arquivo.
+/// Input: `sent` (recebe o identificador dado pelo servidor) e `png` | Output: futuro que aguarda a ação.
 #[cfg(target_os = "linux")]
-pub async fn notify_and_listen_for_edit_in_memory(id: String, png: Vec<u8>) {
-    notify_and_wait(&id, || {
+pub async fn notify_and_listen_for_edit_in_memory(sent: Arc<AtomicU32>, png: Vec<u8>) {
+    notify_and_wait(&sent, || {
         info!("notification clicked; launching editor from memory");
         spawn_editor_from_memory(png);
     })
     .await;
 }
 
-/// Gera um identificador único de notificação.
-/// Input: nenhum | Output: texto do identificador.
-#[cfg(target_os = "linux")]
-pub fn new_notification_id() -> String {
-    format!("lx-snip-{}", uuid::Uuid::new_v4())
-}
-
 /// Retira a notificação quando o conteúdo que ela oferecia deixa de existir.
-/// Input: `id` da notificação | Output: nenhum (falhas são apenas registradas).
+/// Input: `id` dado pelo servidor (`0` se nada foi enviado) | Output: nenhum (falhas só são registradas).
 #[cfg(target_os = "linux")]
-pub async fn withdraw(id: &str) {
-    use ashpd::desktop::notification::NotificationProxy;
-
-    match NotificationProxy::new().await {
-        Ok(proxy) => {
-            if let Err(err) = proxy.remove_notification(id).await {
-                warn!(error = %err, "failed to remove expired notification");
-            }
-        }
-        Err(err) => warn!(error = %err, "failed to create ashpd NotificationProxy"),
-    }
-}
-
-/// Publica a notificação pelo portal e executa `on_edit` se a ação for acionada.
-/// Input: `id` e `on_edit` | Output: futuro que termina após a ação ou em falha do portal.
-#[cfg(target_os = "linux")]
-async fn notify_and_wait(id: &str, on_edit: impl FnOnce()) {
-    use ashpd::desktop::notification::{Button, Notification, NotificationProxy};
-    use tracing::debug;
-
-    let proxy = match NotificationProxy::new().await {
-        Ok(p) => p,
-        Err(err) => {
-            warn!(error = %err, "failed to create ashpd NotificationProxy");
-            return;
-        }
-    };
-
-    let notification = Notification::new("Snip copied to clipboard")
-        .body("Click to open in the annotation editor.")
-        .default_action("edit")
-        .button(Button::new("Edit", "edit"));
-
-    if let Err(err) = proxy.add_notification(id, notification).await {
-        warn!(error = %err, "failed to send desktop notification");
+pub async fn withdraw(id: u32) {
+    if id == 0 {
         return;
     }
-
-    let mut stream = match proxy.receive_action_invoked().await {
-        Ok(s) => s,
-        Err(err) => {
-            debug!(error = %err, "failed to subscribe to notification action_invoked");
-            return;
-        }
+    let closed = match notification_proxy().await {
+        Ok(proxy) => proxy.call::<_, _, ()>("CloseNotification", &(id,)).await,
+        Err(err) => Err(err),
     };
+    if let Err(err) = closed {
+        warn!(error = %err, "failed to remove expired notification");
+    }
+}
 
+/// Abre o serviço de notificações do desktop. O portal não serve aqui: o GNOME descarta, sem erro,
+/// notificações de aplicativos sem arquivo `.desktop` instalado.
+/// Input: nenhum | Output: proxy D-Bus de `org.freedesktop.Notifications`.
+#[cfg(target_os = "linux")]
+async fn notification_proxy() -> zbus::Result<zbus::Proxy<'static>> {
+    let connection = zbus::Connection::session().await?;
+    zbus::Proxy::new(
+        &connection,
+        "org.freedesktop.Notifications",
+        "/org/freedesktop/Notifications",
+        "org.freedesktop.Notifications",
+    )
+    .await
+}
+
+/// Publica a notificação "copiado" com a ação de editar.
+/// Input: `proxy` do serviço | Output: identificador atribuído pelo servidor.
+#[cfg(target_os = "linux")]
+async fn send_copied(proxy: &zbus::Proxy<'_>) -> zbus::Result<u32> {
+    let actions = ["default", "Edit", "edit", "Edit"];
+    let hints = std::collections::HashMap::<&str, zbus::zvariant::Value<'_>>::new();
+    proxy
+        .call(
+            "Notify",
+            &(
+                "Snipping Tool",
+                0u32,
+                "accessories-screenshot",
+                "Snip copied to clipboard",
+                "Click to open in the annotation editor.",
+                &actions[..],
+                hints,
+                -1i32,
+            ),
+        )
+        .await
+}
+
+/// Publica a notificação e executa `on_edit` se uma das ações for acionada.
+/// Input: `sent` e `on_edit` | Output: futuro que termina na ação, no fechamento ou em falha.
+#[cfg(target_os = "linux")]
+async fn notify_and_wait(sent: &AtomicU32, on_edit: impl FnOnce()) {
     use iced::futures::StreamExt;
-    while let Some(action) = stream.next().await {
-        if action.id() == id && action.name() == "edit" {
-            on_edit();
-            let _ = proxy.remove_notification(id).await;
-            break;
+
+    let result = async {
+        let proxy = notification_proxy().await?;
+        // A escuta começa antes do envio para não perder um clique imediato.
+        let mut signals = proxy.receive_all_signals().await?;
+        let id = send_copied(&proxy).await?;
+        sent.store(id, Ordering::SeqCst);
+        while let Some(signal) = signals.next().await {
+            match signal.header().member().map(|m| m.as_str()) {
+                Some("ActionInvoked") => {
+                    let (target, _action): (u32, String) = signal.body().deserialize()?;
+                    if target == id {
+                        return Ok(true);
+                    }
+                }
+                Some("NotificationClosed") => {
+                    let (target, _reason): (u32, u32) = signal.body().deserialize()?;
+                    if target == id {
+                        break;
+                    }
+                }
+                _ => {}
+            }
         }
+        Ok::<bool, zbus::Error>(false)
+    }
+    .await;
+
+    match result {
+        Ok(true) => on_edit(),
+        Ok(false) => {}
+        Err(err) => warn!(error = %err, "failed to notify about the copied snip"),
     }
 }
 
