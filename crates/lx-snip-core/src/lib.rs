@@ -1,10 +1,11 @@
 //! Módulo: `lx_snip_core`
-//! Objetivos: Fornecer a biblioteca central do `lx-snippingtool` (geometria de seleção, configuração, histórico em disco, cena de anotações, exportação destrutiva, traits de plataforma e telemetria).
-//! Principais itens: `config`, `export`, `geometry`, `platform`, `scene`, `storage` e `telemetry`.
+//! Objetivos: Fornecer a biblioteca central do `lx-snippingtool` (contratos de captura, geometria de seleção, configuração, histórico em disco, cena de anotações, exportação destrutiva, traits de plataforma e telemetria).
+//! Principais itens: `capture`, `config`, `export`, `geometry`, `platform`, `scene`, `storage` e `telemetry`.
 //! Última alteração: 2026-12-19
 
 #![warn(missing_docs)]
 
+pub mod capture;
 pub mod config;
 pub mod export;
 pub mod geometry;

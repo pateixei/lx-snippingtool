@@ -1,6 +1,6 @@
 //! Módulo: `geometry`
-//! Objetivos: Converter coordenadas de seleção locais (área útil com letterbox, rotação e espelhamento) em pixels da fonte e extrair regiões de `CapturedImage`.
-//! Principais itens: `PixelSize`, `Rotation`, `ViewportTransform`, `PixelRegion` e `GeometryError`.
+//! Objetivos: Converter coordenadas de seleção locais (área útil com letterbox, rotação e espelhamento) em pixels da fonte, expor a região da fonte inteira e extrair regiões de `CapturedImage`.
+//! Principais itens: `PixelSize`, `Rotation`, `ViewportTransform` (`full_region`, `map_rect`, `map_path`), `PixelRegion` e `GeometryError`.
 //! Última alteração: 2026-12-19
 
 use thiserror::Error;
@@ -141,6 +141,18 @@ impl ViewportTransform {
         let x = (self.viewport.x as f64) + u * (self.viewport.width as f64);
         let y = (self.viewport.y as f64) + v * (self.viewport.height as f64);
         Point::new(x as f32, y as f32)
+    }
+
+    /// Região que cobre a fonte inteira, sem polígono.
+    /// Input: nenhum (`&self`) | Output: `PixelRegion` cobrindo toda a imagem da fonte.
+    pub fn full_region(&self) -> PixelRegion {
+        PixelRegion {
+            x: 0,
+            y: 0,
+            width: self.source.width,
+            height: self.source.height,
+            polygon: None,
+        }
     }
 
     /// Converte um retângulo local em uma região de pixels, tolerando arrasto invertido.
