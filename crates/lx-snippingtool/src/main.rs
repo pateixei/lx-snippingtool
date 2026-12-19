@@ -181,9 +181,13 @@ fn delivery_plan(
     after: Option<AfterCapture>,
     config: &AppConfig,
 ) -> DeliveryPlan {
+    // Ordem: linha de comando, ponto de entrada e só então a preferência salva.
+    let preferred = config
+        .after_capture
+        .filter(|_| origin == EntryPoint::Window);
     resolve(DeliveryRequest {
         origin,
-        after,
+        after: after.or(preferred),
         auto_copy: config.auto_copy,
         history: config.save_original_to_history,
         ..DeliveryRequest::default()
@@ -3085,6 +3089,7 @@ fn main() {
     };
 
     let pending_clipboard: Arc<Mutex<Option<ClipboardJob>>> = Arc::new(Mutex::new(None));
+    let notify = config.notify;
 
     #[cfg(target_os = "linux")]
     let ran_layershell = {
@@ -3175,7 +3180,7 @@ fn main() {
             rt.block_on(async move {
                 #[cfg(target_os = "linux")]
                 {
-                    if !job.snip_path.as_os_str().is_empty() {
+                    if notify && !job.snip_path.as_os_str().is_empty() {
                         let path = job.snip_path.clone();
                         tokio::spawn(async move {
                             notification::notify_and_listen_for_edit(path).await;
@@ -3196,7 +3201,7 @@ fn main() {
                     {
                         warn!(error = %err, "clipboard copy failed");
                     }
-                    if !job.snip_path.as_os_str().is_empty() {
+                    if notify && !job.snip_path.as_os_str().is_empty() {
                         notification::notify_and_listen_for_edit(job.snip_path).await;
                     }
                 }
@@ -3221,6 +3226,15 @@ mod tests {
         assert!(quick.copy && !quick.edit);
         let both = delivery_plan(EntryPoint::Quick, Some(AfterCapture::CopyEdit), &config);
         assert!(both.copy && both.edit);
+
+        let prefers_copy = AppConfig {
+            after_capture: Some(AfterCapture::Copy),
+            ..config
+        };
+        let window = delivery_plan(EntryPoint::Window, None, &prefers_copy);
+        assert!(window.copy && !window.edit);
+        let chosen = delivery_plan(EntryPoint::Window, Some(AfterCapture::Edit), &prefers_copy);
+        assert!(chosen.edit && !chosen.copy);
     }
 
     #[test]
