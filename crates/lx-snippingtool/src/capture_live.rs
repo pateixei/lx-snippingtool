@@ -35,11 +35,11 @@ use crate::capture_wayland::{
 use crate::capture_x11::create_anonymous_shm_file;
 
 /// Cor do seletor em BGRA pré-multiplicado, como o `wl_shm` `Argb8888` espera em little-endian.
-const MARKER_BGRA: [u8; 4] = [255, 0, 255, 255];
+const MARKER_BGRA: [u8; 4] = [0, 255, 0, 255];
 /// A mesma cor nos quadros RGBA do `ScreenCast`.
-const MARKER_RGB: [u8; 3] = [255, 0, 255];
+const MARKER_RGB: [u8; 3] = [0, 255, 0];
 /// Espessura da borda marcadora em pixels lógicos.
-const BORDER: u32 = 12;
+const BORDER: u32 = 1;
 /// Contaminação abaixo da qual um quadro é considerado sem o seletor.
 const CLEAN_LIMIT: f32 = 0.02;
 /// Tempo de observação depois da confirmação.
@@ -197,7 +197,7 @@ fn blackened_fraction(baseline: &Frame, frame: &Frame, points: &[Point]) -> f32 
 /// Localiza o seletor no quadro pelo retângulo que envolve os pixels que viraram a cor marcadora.
 /// Input: `baseline` e `during` de mesmo tamanho | Output: retângulo em pixels da fonte, se encontrado.
 fn locate_marker(baseline: &Frame, during: &Frame) -> Option<Rect> {
-    let marker = |rgba: &[u8; 4]| rgba[0] > 240 && rgba[1] < 15 && rgba[2] > 240;
+    let marker = |rgba: &[u8; 4]| rgba[0] < 15 && rgba[1] > 240 && rgba[2] < 15;
     let width = during.width as usize;
     let mut bounds: Option<(usize, usize, usize, usize)> = None;
     let pairs = during
@@ -381,10 +381,10 @@ impl App {
                 let end = self.pointer;
                 let x = (start.x.min(end.x) as u32, start.x.max(end.x) as u32);
                 let y = (start.y.min(end.y) as u32, start.y.max(end.y) as u32);
-                fill(&mut pixels, width, height, x, (y.0, y.0 + 3));
-                fill(&mut pixels, width, height, x, (y.1, y.1 + 3));
-                fill(&mut pixels, width, height, (x.0, x.0 + 3), y);
-                fill(&mut pixels, width, height, (x.1, x.1 + 3), y);
+                fill(&mut pixels, width, height, x, (y.0, y.0 + BORDER));
+                fill(&mut pixels, width, height, x, (y.1, y.1 + BORDER));
+                fill(&mut pixels, width, height, (x.0, x.0 + BORDER), y);
+                fill(&mut pixels, width, height, (x.1, x.1 + BORDER), y);
             }
         }
         buffers
@@ -1014,10 +1014,10 @@ mod tests {
     #[test]
     fn contamination_tracks_how_much_marker_is_blended() {
         let points = [Point::new(1.0, 1.0), Point::new(6.0, 6.0)];
-        let base = solid([0, 100, 0]);
+        let base = solid([100, 0, 100]);
         assert_eq!(contamination(&base, &base, &points), 0.0);
         assert!(contamination(&base, &solid(MARKER_RGB), &points) > 0.99);
-        let half = contamination(&base, &solid([127, 50, 127]), &points);
+        let half = contamination(&base, &solid([50, 127, 50]), &points);
         assert!((half - 0.5).abs() < 0.02);
         assert_eq!(unchanged_fraction(&base, &base, &points), 1.0);
         assert_eq!(unchanged_fraction(&base, &solid([9, 9, 9]), &points), 0.0);
@@ -1027,7 +1027,7 @@ mod tests {
 
     #[test]
     fn marker_position_calibrates_an_offset_window() {
-        let baseline = solid([0, 100, 0]);
+        let baseline = solid([100, 0, 100]);
         let mut during = baseline.clone();
         for (x, y) in [(2usize, 3usize), (7, 3), (2, 7), (7, 7)] {
             let start = (y * 8 + x) * 4;
@@ -1042,5 +1042,60 @@ mod tests {
         };
         let viewport = surface_viewport((12, 10), Rect::new(2.0, 3.0, 6.0, 5.0), source);
         assert_eq!(viewport, Rect::new(-4.0, -6.0, 16.0, 16.0));
+    }
+
+    #[test]
+    fn one_pixel_border_is_located_and_sampled() {
+        // Superfície 100x80 exibida a partir de (0, 32) em uma fonte 100x120.
+        let (width, height) = (100u32, 80u32);
+        let source = PixelSize {
+            width: 100,
+            height: 120,
+        };
+        let mut surface = vec![0u8; (width * height * 4) as usize];
+        fill(&mut surface, width, height, (0, width), (0, BORDER));
+        fill(
+            &mut surface,
+            width,
+            height,
+            (0, width),
+            (height - BORDER, height),
+        );
+        fill(&mut surface, width, height, (0, BORDER), (0, height));
+        fill(
+            &mut surface,
+            width,
+            height,
+            (width - BORDER, width),
+            (0, height),
+        );
+        let baseline = Frame {
+            rgba: [100, 0, 100, 255].repeat((source.width * source.height) as usize),
+            width: source.width,
+            height: source.height,
+        };
+        let mut during = baseline.clone();
+        for row in 0..height {
+            for column in 0..width {
+                let from = ((row * width + column) * 4) as usize;
+                if surface[from + 3] != 0 {
+                    let to = (((row + 32) * source.width + column) * 4) as usize;
+                    during.rgba[to..to + 3].copy_from_slice(&MARKER_RGB);
+                }
+            }
+        }
+        let marker = locate_marker(&baseline, &during);
+        assert_eq!(marker, Some(Rect::new(0.0, 32.0, 100.0, 80.0)));
+        let viewport = surface_viewport((width, height), Rect::new(0.0, 32.0, 100.0, 80.0), source);
+        let transform = ViewportTransform::new(viewport, source);
+        assert!(transform.is_ok());
+        if let Ok(transform) = transform {
+            let (border, _) = sample_points(width as f32, height as f32);
+            let border: Vec<Point> = border
+                .iter()
+                .map(|p| transform.local_to_pixel(*p))
+                .collect();
+            assert!(contamination(&baseline, &during, &border) > 0.99);
+        }
     }
 }
