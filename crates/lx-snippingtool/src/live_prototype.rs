@@ -1,6 +1,7 @@
 //! Módulo: `live_prototype`
 //! Objetivos: Protótipo experimental da entrega 1B: seletor transparente sobre o desktop ao vivo em uma superfície Wayland nativa (`xdg-shell`, ARGB8888), com medição de quantos quadros do `ScreenCast` ainda contêm o seletor depois da confirmação. Não altera a captura padrão.
-//! Principais itens: `run`, `App`, `Shared`, `Report`, `contamination`, `unchanged_fraction`
+//! Principais itens: `run`, `App`, `Shared`, `Report`, `contamination`, `unchanged_fraction`, `blackened_fraction`, `locate_marker`, `surface_viewport`
+//! Observação: usa janela maximizada porque o GNOME pinta preto atrás de janelas em tela cheia.
 //! Última alteração: 2026-12-19
 
 use std::fs::{self, File};
@@ -81,7 +82,7 @@ struct Sample {
 }
 
 /// Estado trocado entre a thread do `PipeWire` e a do seletor.
-/// Armazena: `latest`, `baseline`, `border`, `armed`, `samples`, `clean`, `presented`, `quit` e `error` | Principais métodos: `observe`.
+/// Armazena: `latest`, `baseline`, `border`, `inner`, `armed`, `removed`, `samples`, `clean`, `presented`, `quit` e `error` | Principais métodos: `observe`.
 #[derive(Debug, Default)]
 struct Shared {
     /// Último quadro recebido.
@@ -90,11 +91,15 @@ struct Shared {
     baseline: Option<Arc<Frame>>,
     /// Pontos da borda marcadora em pixels da fonte.
     border: Vec<Point>,
+    /// Pontos internos do seletor em pixels da fonte.
+    inner: Vec<Point>,
+    /// Indica que a janela do seletor já foi destruída.
+    removed: bool,
     /// Instante da confirmação da seleção.
     armed: Option<Instant>,
     /// Medições posteriores à confirmação.
     samples: Vec<Sample>,
-    /// Primeiro quadro limpo recebido depois da apresentação da superfície transparente.
+    /// Primeiro quadro limpo, e não enegrecido, recebido depois de destruir a janela.
     clean: Option<(u128, Arc<Frame>)>,
     /// Instante em que o compositor confirmou a superfície transparente.
     presented: Option<u128>,
@@ -116,7 +121,11 @@ impl Shared {
                 millis,
                 contamination: value,
             });
-            if self.presented.is_some() && self.clean.is_none() && value < CLEAN_LIMIT {
+            if self.removed
+                && self.clean.is_none()
+                && value < CLEAN_LIMIT
+                && blackened_fraction(&baseline, &frame, &self.inner) < 0.5
+            {
                 self.clean = Some((millis, frame.clone()));
             }
         }
@@ -172,6 +181,59 @@ fn unchanged_fraction(baseline: &Frame, frame: &Frame, points: &[Point]) -> f32 
         })
         .count();
     same as f32 / points.len().max(1) as f32
+}
+
+/// Mede quantos pontos viraram preto sem que a referência fosse preta.
+/// Input: `baseline`, `frame` e `points` | Output: fração de 0 a 1.
+fn blackened_fraction(baseline: &Frame, frame: &Frame, points: &[Point]) -> f32 {
+    let black = |color: [u8; 3]| color.iter().all(|channel| *channel < 8);
+    let turned = points
+        .iter()
+        .filter(|point| black(frame.pixel(**point)) && !black(baseline.pixel(**point)))
+        .count();
+    turned as f32 / points.len().max(1) as f32
+}
+
+/// Localiza o seletor no quadro pelo retângulo que envolve os pixels que viraram a cor marcadora.
+/// Input: `baseline` e `during` de mesmo tamanho | Output: retângulo em pixels da fonte, se encontrado.
+fn locate_marker(baseline: &Frame, during: &Frame) -> Option<Rect> {
+    let marker = |rgba: &[u8; 4]| rgba[0] > 240 && rgba[1] < 15 && rgba[2] > 240;
+    let width = during.width as usize;
+    let mut bounds: Option<(usize, usize, usize, usize)> = None;
+    let pairs = during
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(baseline.rgba.as_chunks::<4>().0.iter());
+    for (index, (now, before)) in pairs.enumerate() {
+        if marker(now) && !marker(before) {
+            let (x, y) = (index % width, index / width);
+            let (x0, y0, x1, y1) = bounds.unwrap_or((x, y, x, y));
+            bounds = Some((x0.min(x), y0.min(y), x1.max(x), y1.max(y)));
+        }
+    }
+    bounds.map(|(x0, y0, x1, y1)| {
+        Rect::new(
+            x0 as f32,
+            y0 as f32,
+            (x1 - x0 + 1) as f32,
+            (y1 - y0 + 1) as f32,
+        )
+    })
+}
+
+/// Descreve a fonte inteira em coordenadas do seletor, sabendo onde ele aparece no stream.
+/// Input: tamanho lógico do seletor, `marker` em pixels e tamanho da fonte | Output: área da fonte.
+fn surface_viewport(size: (u32, u32), marker: Rect, source: PixelSize) -> Rect {
+    let scale_x = size.0 as f32 / marker.width;
+    let scale_y = size.1 as f32 / marker.height;
+    Rect::new(
+        -marker.x * scale_x,
+        -marker.y * scale_y,
+        source.width as f32 * scale_x,
+        source.height as f32 * scale_y,
+    )
 }
 
 /// Gera os pontos de medição em coordenadas lógicas: centro da borda e uma grade interna.
@@ -690,7 +752,7 @@ fn select_and_measure(shared: &Mutex<Shared>) -> Result<Report, String> {
     let shell = base.get_xdg_surface(&surface, &qh, ());
     let toplevel = shell.get_toplevel(&qh, ());
     toplevel.set_title("Protótipo de seleção ao vivo".to_string());
-    toplevel.set_fullscreen(None);
+    toplevel.set_maximized();
     surface.commit();
 
     let mut app = App {
@@ -722,14 +784,20 @@ fn select_and_measure(shared: &Mutex<Shared>) -> Result<Report, String> {
 
     let during = lock(shared).latest.clone().ok_or("sem quadro durante")?;
     let (width, height) = app.size;
-    let transform = ViewportTransform::new(
-        Rect::new(0.0, 0.0, width as f32, height as f32),
-        PixelSize {
-            width: baseline.width,
-            height: baseline.height,
-        },
-    )
-    .map_err(|e| e.to_string())?;
+    let source = PixelSize {
+        width: baseline.width,
+        height: baseline.height,
+    };
+    let Some(marker) = locate_marker(&baseline, &during) else {
+        return Ok(Report {
+            text: "INCONCLUSIVO: o marcador não apareceu no stream (outro monitor?); \
+                   nada foi salvo\n"
+                .to_string(),
+            image: None,
+        });
+    };
+    let transform = ViewportTransform::new(surface_viewport(app.size, marker, source), source)
+        .map_err(|e| e.to_string())?;
     let (border, inner) = sample_points(width as f32, height as f32);
     let border: Vec<Point> = border
         .iter()
@@ -738,12 +806,14 @@ fn select_and_measure(shared: &Mutex<Shared>) -> Result<Report, String> {
     let inner: Vec<Point> = inner.iter().map(|p| transform.local_to_pixel(*p)).collect();
     let visible_marker = contamination(&baseline, &during, &border);
     let see_through = unchanged_fraction(&baseline, &during, &inner);
+    let blackened = blackened_fraction(&baseline, &during, &inner);
     let region = transform.map_rect(rect).map_err(|e| e.to_string())?;
 
     {
         let mut state = lock(shared);
         state.baseline = Some(baseline.clone());
         state.border = border;
+        state.inner = inner;
         state.armed = Some(Instant::now());
     }
     let armed = Instant::now();
@@ -769,23 +839,30 @@ fn select_and_measure(shared: &Mutex<Shared>) -> Result<Report, String> {
     shell.destroy();
     surface.destroy();
     queue.roundtrip(&mut app).map_err(|e| e.to_string())?;
+    lock(shared).removed = true;
     thread::sleep(OBSERVE);
 
     let state = lock(shared);
     let mut text = format!(
         "superfície: {width}x{height} lógicos; stream: {}x{} px\n\
+         janela maximizada no stream: x={} y={} {}x{}\n\
          seleção em pixels: x={} y={} {}x{}\n\
          durante o seletor: marcador visível {:.0}% (esperado perto de 100%), \
-         desktop inalterado no interior {:.0}% (transparência)\n\
+         desktop inalterado no interior {:.0}% e enegrecido {:.0}% (transparência)\n\
          apresentação do quadro transparente: {}\n",
         baseline.width,
         baseline.height,
+        marker.x,
+        marker.y,
+        marker.width,
+        marker.height,
         region.x,
         region.y,
         region.width,
         region.height,
         visible_marker * 100.0,
         see_through * 100.0,
+        blackened * 100.0,
         match state.presented {
             Some(ms) => format!("confirmada em {ms} ms"),
             None => "sem confirmação".to_string(),
@@ -833,7 +910,7 @@ fn select_and_measure(shared: &Mutex<Shared>) -> Result<Report, String> {
     if visible_marker < 0.8 {
         text.push_str(
             "INCONCLUSIVO: o marcador não foi detectado durante o seletor \
-             (outro monitor, escala ou janela fora de tela cheia)\n",
+             (outro monitor, escala ou janela encoberta)\n",
         );
     }
     Ok(Report { text, image })
@@ -901,5 +978,26 @@ mod tests {
         assert!((half - 0.5).abs() < 0.02);
         assert_eq!(unchanged_fraction(&base, &base, &points), 1.0);
         assert_eq!(unchanged_fraction(&base, &solid([9, 9, 9]), &points), 0.0);
+        assert_eq!(blackened_fraction(&base, &solid([0, 0, 0]), &points), 1.0);
+        assert_eq!(blackened_fraction(&base, &base, &points), 0.0);
+    }
+
+    #[test]
+    fn marker_position_calibrates_an_offset_window() {
+        let baseline = solid([0, 100, 0]);
+        let mut during = baseline.clone();
+        for (x, y) in [(2usize, 3usize), (7, 3), (2, 7), (7, 7)] {
+            let start = (y * 8 + x) * 4;
+            during.rgba[start..start + 3].copy_from_slice(&MARKER_RGB);
+        }
+        let marker = locate_marker(&baseline, &during);
+        assert_eq!(marker, Some(Rect::new(2.0, 3.0, 6.0, 5.0)));
+        assert_eq!(locate_marker(&baseline, &baseline), None);
+        let source = PixelSize {
+            width: 8,
+            height: 8,
+        };
+        let viewport = surface_viewport((12, 10), Rect::new(2.0, 3.0, 6.0, 5.0), source);
+        assert_eq!(viewport, Rect::new(-4.0, -6.0, 16.0, 16.0));
     }
 }
