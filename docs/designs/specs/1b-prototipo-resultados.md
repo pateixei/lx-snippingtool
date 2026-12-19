@@ -22,3 +22,8 @@ Comando: `lx-snippingtool --prototype-live`. Medições de 2026-12-19, um ciclo 
 
 O aceite do plano pede 30 ciclos com cena animada e carga, além de outras escalas e de dois
 monitores. A captura ao vivo continua fora do padrão.
+
+## Integração ao app
+
+`--mode rect --timing live` testado pelo usuário em 2026-12-19: o desktop continuou visível
+durante a seleção, o editor abriu com o recorte e copiar e colar funcionou. Um ciclo.
