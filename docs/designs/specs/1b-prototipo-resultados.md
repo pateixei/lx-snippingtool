@@ -27,3 +27,6 @@ monitores. A captura ao vivo continua fora do padrão.
 
 `--mode rect --timing live` testado pelo usuário em 2026-12-19: o desktop continuou visível
 durante a seleção, o editor abriu com o recorte e copiar e colar funcionou. Um ciclo.
+
+`--timing live --quick` com a borda verde de 1 px testado pelo usuário em 2026-12-19: funcionou
+(cópia sem abrir o editor). Um ciclo.
