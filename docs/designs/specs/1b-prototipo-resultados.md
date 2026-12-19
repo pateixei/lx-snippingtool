@@ -32,3 +32,7 @@ durante a seleção, o editor abriu com o recorte e copiar e colar funcionou. Um
 (cópia sem abrir o editor). Um ciclo.
 
 Dimensões durante a seleção: legíveis no monitor do usuário em 2026-12-19.
+
+Notificação após `--quick` e "Edit" abrindo o editor a partir da memória: testados pelo usuário
+em 2026-12-19, um ciclo. A notificação pelo portal não aparecia no GNOME (`InvalidApp`, app sem
+`.desktop` instalado); o app passou a usar `org.freedesktop.Notifications`.
