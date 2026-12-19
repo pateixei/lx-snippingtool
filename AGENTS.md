@@ -36,3 +36,14 @@ Todo arquivo-fonte Rust (`.rs`) alterado ou criado neste repositório **DEVE** s
   - `cargo test --workspace`
   - `cargo clippy --workspace --all-targets -- -D warnings`
   - `cargo doc --workspace --no-deps`
+
+## 5. Delegação ao Qwen local
+
+`scripts/qwen.sh` liga o Qwen local (PolyStrata em `http://localhost:8091`); no modo `auto`, fica ativo quando o servidor responde (`scripts/qwen.sh status`).
+
+- **Divisão do trabalho:** o agente principal escreve a especificação e os testes de aceite, revisa o diff e decide; o Qwen implementa, escreve testes unitários e os executa. O agente principal só implementa depois que o Qwen escalar, ou quando a correção for menor que o próprio pedido.
+- **Tipos de tarefa:** `core` (só `crates/lx-snip-core/`), `unit-tests`, `docs` e `pr-triage`. Captura, portal, PipeWire e interface dependem de um desktop real e não são delegados por padrão.
+- **Modo:** prefira `scripts/qwen.sh session <tarefa> --prompt-file <especificação>` em segundo plano, acompanhando o log e corrigindo com `steer`; `agent` só quando `session` não puder ser usado.
+- **Isolamento:** use um worktree próprio e limpo por tarefa, com os testes de aceite já em um commit. O `freehand` não pede permissão e roda comandos com o acesso do usuário; o worktree e a verificação não são uma sandbox.
+- **Verificação:** `scripts/quality-gate.sh` barra arquivos protegidos ou fora do escopo, confere o cabeçalho da seção 1 e roda `fmt`, `clippy`, `doc` e `test`. O Qwen não faz commit nem push.
+- **Revisão obrigatória:** passar na verificação não prova que o código está certo. Leia o diff e compare o comportamento com a especificação antes de aceitar.
