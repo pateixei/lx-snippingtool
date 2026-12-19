@@ -53,7 +53,7 @@ fn fractional_edges_expand_outwards() {
 
 #[test]
 fn round_trip_at_scale_175_does_not_grow() {
-    let t = transform(Rect::new(0.0, 0.0, 1097.142_8, 617.142_8), 1920, 1080);
+    let t = transform(Rect::new(0.0, 0.0, 1_097.142_8, 617.142_8), 1920, 1080);
     let a = t.pixel_to_local(Point::new(7.0, 9.0));
     let b = t.pixel_to_local(Point::new(301.0, 203.0));
     let region = t
