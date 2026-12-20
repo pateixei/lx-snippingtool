@@ -33,3 +33,11 @@ pub fn resolve(request: DeliveryRequest) -> DeliveryPlan;
 5. Se nada restar (sem copiar, editar, histórico nem salvar), `edit = true`: nunca descartar
    a captura em silêncio.
 6. `notify` só quando a preferência está ligada e o editor não vai abrir.
+
+## Teste no GNOME Wayland (2026-12-19)
+
+Feito pelo usuário com a cópia instalada: capturar pelo atalho, abrir o editor pela notificação,
+copiar a imagem, copiar um texto em outro aplicativo, fechar o editor e colar. **Saiu o texto**:
+o editor não publica mais a imagem de novo ao fechar (commit `248b5bd`).
+
+Ainda sem teste real: GNOME sem XWayland, X11 e Windows.
