@@ -637,6 +637,11 @@ impl AppCore {
                 }
             }
             AppMessage::ConfirmKey => {
+                if matches!(&self.phase, AppPhase::Overlay(o) if o.mode == CaptureMode::Fullscreen)
+                {
+                    let confirm = AppMessage::Overlay(OverlayMessage::ConfirmFullscreen);
+                    return self.update_core(confirm, use_layershell);
+                }
                 if let AppPhase::Editor(ed) = &mut self.phase {
                     if !ed.curve_waypoints.is_empty() {
                         ed.update(EditorMessage::FinishCurve);

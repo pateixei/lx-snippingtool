@@ -5,7 +5,7 @@
 
 use iced::mouse;
 use iced::widget::canvas::{self, Frame, Geometry, Path, Stroke};
-use iced::widget::{button, container, image, row, stack, text, Column, Container};
+use iced::widget::{button, container, image, opaque, row, stack, text, Column, Container};
 use iced::{event, Alignment, Color, Element, Length, Point as IcedPoint, Rectangle, Size};
 use lx_snip_core::capture::Selection;
 use lx_snip_core::config::CaptureMode;
@@ -29,7 +29,7 @@ pub enum RecordTarget {
 }
 
 /// Mensagens de interação emitidas pelos controles da barra e pelo canvas do overlay.
-/// Armazena: variantes `SelectMode`, `BackToLevel1`, `SelectRecordTarget`, `StartRecordNow`, `ToggleSystemAudio`, `ToggleMic`, `SetDelay`, `PointerDown`, `PointerMove`, `PointerUp`, `ConfirmFullscreen`, `Recapture`, `Cancel` | Principais métodos: nenhum (tipo de mensagem)
+/// Armazena: variantes `SelectMode`, `BackToLevel1`, `SelectRecordTarget`, `StartRecordNow`, `ToggleSystemAudio`, `ToggleMic`, `SetDelay`, `PointerDown`, `PointerMove`, `PointerUp`, `ConfirmFullscreen`, `ToggleDelayMenu`, `Cancel` | Principais métodos: nenhum (tipo de mensagem)
 #[derive(Debug, Clone)]
 pub enum OverlayMessage {
     /// Switch active capture mode in the Level 1 floating pill toolbar.
@@ -44,7 +44,9 @@ pub enum OverlayMessage {
     ToggleSystemAudio,
     /// Toggle microphone capture when recording.
     ToggleMic,
-    /// Set pre-capture delay in seconds (for subsequent/re-triggered captures).
+    /// Open or close the delay menu.
+    ToggleDelayMenu,
+    /// Choose a delay: zero turns it off, any other value retakes the frame after it.
     SetDelay(u8),
     /// Pointer pressed at logical coordinates within the overlay.
     PointerDown(Point),
@@ -54,8 +56,6 @@ pub enum OverlayMessage {
     PointerUp(Point),
     /// Immediately capture the full desktop screenshot.
     ConfirmFullscreen,
-    /// Discard the frozen frame and take another one after the chosen delay.
-    Recapture,
     /// Cancel capture and close the overlay.
     Cancel,
 }
@@ -87,7 +87,7 @@ pub enum OverlayOutcome {
 }
 
 /// Estado completo do overlay de seleção congelada e da barra de ferramentas flutuante.
-/// Armazena: `captured`, `bg_handle`, `mode`, `supports_window_mode`, `windows`, `hovered_window`, `drag_start`, `drag_current`, `lasso_points`, `delay_secs`, `record_target`, `record_system_audio`, `record_mic`, `dark_theme` | Principais métodos: `new`, `with_dark_theme`, `update`, `view`, `view_mode_bar`
+/// Armazena: `captured`, `bg_handle`, `mode`, `supports_window_mode`, `windows`, `hovered_window`, `drag_start`, `drag_current`, `lasso_points`, `delay_secs`, `delay_menu`, `record_target`, `record_system_audio`, `record_mic`, `dark_theme` | Principais métodos: `new`, `with_dark_theme`, `update`, `view`, `view_mode_bar`
 #[derive(Debug, Clone)]
 pub struct OverlayState {
     /// Full captured desktop image.
@@ -110,6 +110,8 @@ pub struct OverlayState {
     pub lasso_points: Vec<Point>,
     /// Current delay setting displayed in the mode bar.
     pub delay_secs: u8,
+    /// Whether the delay menu is open below the mode bar.
+    pub delay_menu: bool,
     /// Active Level 2 target when `mode == CaptureMode::Record`.
     pub record_target: RecordTarget,
     /// Whether system/desktop audio capture is toggled on in Record mode.
@@ -146,6 +148,7 @@ impl OverlayState {
             drag_current: None,
             lasso_points: Vec::new(),
             delay_secs,
+            delay_menu: false,
             record_target: RecordTarget::Fullscreen,
             record_system_audio: true,
             record_mic: false,
@@ -179,14 +182,13 @@ impl OverlayState {
                     return Some(OverlayOutcome::CaptureWindowPortal);
                 }
                 self.mode = mode;
+                self.delay_menu = false;
                 self.drag_start = None;
                 self.drag_current = None;
                 self.lasso_points.clear();
                 self.hovered_window = None;
                 if mode == CaptureMode::Record {
                     self.record_target = RecordTarget::Fullscreen;
-                } else if mode == CaptureMode::Fullscreen {
-                    return self.finish_fullscreen();
                 }
                 None
             }
@@ -232,9 +234,14 @@ impl OverlayState {
                 self.record_mic = !self.record_mic;
                 None
             }
+            OverlayMessage::ToggleDelayMenu => {
+                self.delay_menu = !self.delay_menu;
+                None
+            }
             OverlayMessage::SetDelay(secs) => {
                 self.delay_secs = secs;
-                None
+                self.delay_menu = false;
+                (secs > 0).then_some(OverlayOutcome::Recapture { delay_secs: secs })
             }
             OverlayMessage::PointerDown(pt) => {
                 match self.mode {
@@ -361,11 +368,6 @@ impl OverlayState {
                 CaptureMode::Window | CaptureMode::Fullscreen => None,
             },
             OverlayMessage::ConfirmFullscreen => self.finish_fullscreen(),
-            OverlayMessage::Recapture => {
-                (self.delay_secs > 0).then_some(OverlayOutcome::Recapture {
-                    delay_secs: self.delay_secs,
-                })
-            }
             OverlayMessage::Cancel => Some(OverlayOutcome::Cancelled),
         }
     }
@@ -432,7 +434,8 @@ impl OverlayState {
         .width(Length::Fill)
         .height(Length::Fill);
 
-        let toolbar = self.view_mode_bar();
+        // Cliques na barra, mesmo fora dos botões, não chegam à tela congelada.
+        let toolbar = opaque(self.view_mode_bar());
 
         let top_bar = container(toolbar)
             .width(Length::Fill)
@@ -454,6 +457,20 @@ impl OverlayState {
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .into()
+        }
+    }
+
+    /// Diz em uma linha o que fazer no modo atual.
+    /// Input: `&self` | Output: texto da dica exibida sob a barra
+    fn hint(&self) -> &'static str {
+        if self.delay_menu {
+            return "Escolher um atraso conta e captura a tela de novo";
+        }
+        match self.mode {
+            CaptureMode::Freeform => "Desenhe o contorno · Esc cancela",
+            CaptureMode::Window => "Clique na janela · Esc cancela",
+            CaptureMode::Fullscreen => "Clique ou tecle Enter para capturar a tela · Esc cancela",
+            CaptureMode::Rect | CaptureMode::Record => "Arraste para selecionar · Esc cancela",
         }
     }
 
@@ -487,16 +504,16 @@ impl OverlayState {
             );
             let rec_full_btn = pill_icon_button(
                 icons::ICON_FULLSCREEN,
-                "Fullscreen",
+                "Tela inteira",
                 self.record_target == RecordTarget::Fullscreen,
                 palette,
                 OverlayMessage::SelectRecordTarget(RecordTarget::Fullscreen),
             );
 
             let audio_label = if self.record_system_audio {
-                "Audio: On"
+                "Áudio: ligado"
             } else {
-                "Audio: Off"
+                "Áudio: desligado"
             };
             let audio_btn = button(text(audio_label).size(13))
                 .padding([6, 12])
@@ -504,9 +521,9 @@ impl OverlayState {
                 .on_press(OverlayMessage::ToggleSystemAudio);
 
             let mic_label = if self.record_mic {
-                "Mic: On"
+                "Microfone: ligado"
             } else {
-                "Mic: Off"
+                "Microfone: desligado"
             };
             let mic_btn = button(text(mic_label).size(13))
                 .padding([6, 12])
@@ -567,24 +584,30 @@ impl OverlayState {
             );
             let free_btn = pill_icon_button(
                 icons::ICON_FREEFORM,
-                "Livre",
+                "Laço",
                 self.mode == CaptureMode::Freeform,
                 palette,
                 OverlayMessage::SelectMode(CaptureMode::Freeform),
             );
+            // Sem lista de janelas, o botão abre a escolha do próprio sistema.
+            let window_label = if self.supports_window_mode {
+                "Janela"
+            } else {
+                "Janela…"
+            };
             let window_btn = pill_icon_button(
                 icons::ICON_WINDOW,
-                "Janela",
+                window_label,
                 self.mode == CaptureMode::Window,
                 palette,
                 OverlayMessage::SelectMode(CaptureMode::Window),
             );
             let full_btn = pill_icon_button(
                 icons::ICON_FULLSCREEN,
-                "Fullscreen",
+                "Tela inteira",
                 self.mode == CaptureMode::Fullscreen,
                 palette,
-                OverlayMessage::ConfirmFullscreen,
+                OverlayMessage::SelectMode(CaptureMode::Fullscreen),
             );
             let record_btn = pill_icon_button(
                 icons::ICON_RECORD,
@@ -594,16 +617,10 @@ impl OverlayState {
                 OverlayMessage::SelectMode(CaptureMode::Record),
             );
 
-            let next_delay = match self.delay_secs {
-                0 => 3,
-                3 => 5,
-                5 => 10,
-                _ => 0,
-            };
             let delay_label = if self.delay_secs == 0 {
-                "Delay: Off".to_string()
+                "Atrasar ▾".to_string()
             } else {
-                format!("Delay: {}s", self.delay_secs)
+                format!("Atrasar: {} s ▾", self.delay_secs)
             };
             let delay_btn = button(
                 row![
@@ -614,22 +631,37 @@ impl OverlayState {
                 .align_y(Alignment::Center),
             )
             .padding([6, 12])
-            .style(overlay_pill_btn(false, palette))
-            .on_press(OverlayMessage::SetDelay(next_delay));
+            .style(overlay_pill_btn(self.delay_menu, palette))
+            .on_press(OverlayMessage::ToggleDelayMenu);
 
-            let mut bar = row![rect_btn, free_btn, window_btn, full_btn, record_btn, delay_btn];
-            if self.delay_secs > 0 {
-                let recapture_btn =
-                    button(text(format!("Capturar em {}s", self.delay_secs)).size(13))
-                        .padding([6, 12])
-                        .style(overlay_pill_btn(true, palette))
-                        .on_press(OverlayMessage::Recapture);
-                bar = bar.push(recapture_btn);
-            }
-            bar.push(cancel_btn).spacing(6).align_y(Alignment::Center)
+            row![rect_btn, free_btn, window_btn, full_btn, delay_btn, record_btn, cancel_btn]
+                .spacing(6)
+                .align_y(Alignment::Center)
         };
 
-        Container::new(Column::new().push(bar))
+        let mut content = Column::new()
+            .push(bar)
+            .spacing(6)
+            .align_x(Alignment::Center);
+        if self.mode != CaptureMode::Record {
+            if self.delay_menu {
+                let options = [(0, "Sem atraso"), (3, "3 s"), (5, "5 s"), (10, "10 s")];
+                let menu = options
+                    .into_iter()
+                    .fold(row![].spacing(6), |menu, (secs, label)| {
+                        menu.push(
+                            button(text(label).size(13))
+                                .padding([6, 12])
+                                .style(overlay_pill_btn(self.delay_secs == secs, palette))
+                                .on_press(OverlayMessage::SetDelay(secs)),
+                        )
+                    });
+                content = content.push(menu);
+            }
+            content = content.push(text(self.hint()).size(12).color(palette.fg));
+        }
+
+        Container::new(content)
             .padding([6, 10])
             .style(move |_theme| container::Style {
                 background: Some(iced::Background::Color(palette.pill_bg)),
@@ -879,7 +911,19 @@ impl<'a> canvas::Program<OverlayMessage> for OverlayCanvas<'a> {
             && self.state.drag_start.is_some()
             && self.state.drag_current.is_some();
 
-        if !has_rect {
+        if self.state.mode == CaptureMode::Fullscreen {
+            // Sem véu: o contorno mostra que a tela toda entra na captura.
+            let all = Path::rectangle(
+                IcedPoint::new(2.0, 2.0),
+                Size::new(bounds.width - 4.0, bounds.height - 4.0),
+            );
+            frame.stroke(
+                &all,
+                Stroke::default()
+                    .with_color(Color::from_rgb8(96, 165, 250))
+                    .with_width(4.0),
+            );
+        } else if !has_rect {
             // Dimmed backdrop over the frozen desktop.
             frame.fill_rectangle(
                 IcedPoint::ORIGIN,
@@ -1140,7 +1184,7 @@ mod tests {
     }
 
     #[test]
-    fn recapture_needs_a_chosen_delay() {
+    fn mode_buttons_arm_and_only_a_delay_or_the_screen_captures() {
         let captured = CapturedImage {
             rgba: vec![0u8; 16],
             width: 2,
@@ -1148,10 +1192,21 @@ mod tests {
             outputs: vec![],
         };
         let mut st = OverlayState::new(captured, CaptureMode::Rect, 0, false, vec![]);
-        assert!(st.update(OverlayMessage::Recapture).is_none());
-        st.update(OverlayMessage::SetDelay(5));
+
+        assert!(st
+            .update(OverlayMessage::SelectMode(CaptureMode::Fullscreen))
+            .is_none());
         assert!(matches!(
-            st.update(OverlayMessage::Recapture),
+            st.update(OverlayMessage::PointerDown(Point::new(1.0, 1.0))),
+            Some(OverlayOutcome::Selected(Selection::Full))
+        ));
+
+        assert!(st.update(OverlayMessage::ToggleDelayMenu).is_none());
+        assert!(st.delay_menu);
+        assert!(st.update(OverlayMessage::SetDelay(0)).is_none());
+        assert!(!st.delay_menu);
+        assert!(matches!(
+            st.update(OverlayMessage::SetDelay(5)),
             Some(OverlayOutcome::Recapture { delay_secs: 5 })
         ));
     }
