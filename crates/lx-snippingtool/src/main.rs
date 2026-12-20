@@ -725,9 +725,11 @@ impl AppCore {
                 let AppPhase::Overlay(overlay) = &mut self.phase else {
                     return Task::none();
                 };
+                // O atraso escolhido no seletor vale também para Nova captura.
+                if let OverlayMessage::SetDelay(secs) = ov_msg {
+                    self.delay_secs = secs;
+                }
                 let outcome = overlay.update(ov_msg);
-                // O atraso escolhido vale também para a próxima captura.
-                self.delay_secs = overlay.delay_secs;
                 let attempt = self.coordinator.attempt();
                 match outcome {
                     Some(OverlayOutcome::Selected(selection)) => match attempt {
@@ -738,8 +740,9 @@ impl AppCore {
                         }),
                         None => Task::none(),
                     },
-                    Some(OverlayOutcome::Recapture { delay_secs }) => match attempt {
+                    Some(OverlayOutcome::Recapture { delay_secs, mode }) => match attempt {
                         Some(attempt) => {
+                            self.mode = mode;
                             self.frame = None;
                             self.dispatch(CaptureEvent::DelayConfirmed {
                                 attempt,
@@ -2085,7 +2088,10 @@ impl AppCore {
         let Some(frame) = &self.frame else {
             return Task::none();
         };
-        if self.mode == CaptureMode::Window && !frame.supports_window {
+        // Tela inteira, e janela já escolhida no sistema, não têm o que selecionar.
+        if self.mode == CaptureMode::Fullscreen
+            || (self.mode == CaptureMode::Window && !frame.supports_window)
+        {
             return self.dispatch_with(
                 CaptureEvent::Confirmed {
                     attempt,
@@ -2099,7 +2105,8 @@ impl AppCore {
         let overlay = OverlayState::new(
             frame.image.clone(),
             self.mode,
-            self.delay_secs,
+            // Qualquer contagem já aconteceu antes deste quadro.
+            0,
             frame.supports_window,
             frame.windows.clone(),
         )

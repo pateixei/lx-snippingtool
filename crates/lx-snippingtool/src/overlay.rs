@@ -46,7 +46,7 @@ pub enum OverlayMessage {
     ToggleMic,
     /// Open or close the delay menu.
     ToggleDelayMenu,
-    /// Choose a delay: zero turns it off, any other value retakes the frame after it.
+    /// Choose a delay for the next mode button; it captures nothing by itself.
     SetDelay(u8),
     /// Pointer pressed at logical coordinates within the overlay.
     PointerDown(Point),
@@ -66,10 +66,12 @@ pub enum OverlayMessage {
 pub enum OverlayOutcome {
     /// Selection completed, in pixel coordinates of the frozen frame.
     Selected(Selection),
-    /// User asked for a new frame after `delay_secs`.
+    /// User picked a mode with a delay pending: count down, then capture in that mode.
     Recapture {
         /// Countdown before the new frame, in seconds.
         delay_secs: u8,
+        /// Mode to apply to the new frame.
+        mode: CaptureMode,
     },
     /// User chose `Janela` on Wayland: close overlay and invoke the Wayland portal window picker.
     CaptureWindowPortal,
@@ -173,11 +175,23 @@ impl OverlayState {
         })
     }
 
+    /// Se há atraso pendente, transforma a escolha de um modo de captura em contagem.
+    /// Input: modo escolhido | Output: `Some(Recapture)` com atraso, `None` sem atraso ou para gravação.
+    fn delayed(&self, mode: CaptureMode) -> Option<OverlayOutcome> {
+        (self.delay_secs > 0 && mode != CaptureMode::Record).then_some(OverlayOutcome::Recapture {
+            delay_secs: self.delay_secs,
+            mode,
+        })
+    }
+
     /// Processa uma mensagem de interação do usuário e devolve o desfecho se a seleção foi concluída ou cancelada.
     /// Input: `&mut self`, `msg` (`OverlayMessage`) | Output: `Option<OverlayOutcome>`
     pub fn update(&mut self, msg: OverlayMessage) -> Option<OverlayOutcome> {
         match msg {
             OverlayMessage::SelectMode(mode) => {
+                if let Some(outcome) = self.delayed(mode) {
+                    return Some(outcome);
+                }
                 if mode == CaptureMode::Window && !self.supports_window_mode {
                     return Some(OverlayOutcome::CaptureWindowPortal);
                 }
@@ -243,9 +257,13 @@ impl OverlayState {
             OverlayMessage::SetDelay(secs) => {
                 self.delay_secs = secs;
                 self.delay_menu = false;
-                (secs > 0).then_some(OverlayOutcome::Recapture { delay_secs: secs })
+                None
             }
             OverlayMessage::PointerDown(pt) => {
+                // Com atraso pendente, a tela atual não é a que será capturada.
+                if self.delay_secs > 0 && self.mode != CaptureMode::Record {
+                    return None;
+                }
                 match self.mode {
                     CaptureMode::Rect => {
                         self.drag_start = Some(pt);
@@ -369,7 +387,9 @@ impl OverlayState {
                 }
                 CaptureMode::Window | CaptureMode::Fullscreen => None,
             },
-            OverlayMessage::ConfirmFullscreen => self.finish_fullscreen(),
+            OverlayMessage::ConfirmFullscreen => self
+                .delayed(CaptureMode::Fullscreen)
+                .or_else(|| self.finish_fullscreen()),
             OverlayMessage::Cancel => Some(OverlayOutcome::Cancelled),
         }
     }
@@ -466,7 +486,10 @@ impl OverlayState {
     /// Input: `&self` | Output: texto da dica exibida sob a barra
     fn hint(&self) -> &'static str {
         if self.delay_menu {
-            return "Escolher um atraso conta e captura a tela de novo";
+            return "O atraso vale para o modo que você escolher em seguida";
+        }
+        if self.delay_secs > 0 {
+            return "Clique em um modo para contar e capturar · Esc cancela";
         }
         match self.mode {
             CaptureMode::Freeform => "Desenhe o contorno · Esc cancela",
@@ -1176,7 +1199,7 @@ mod tests {
     }
 
     #[test]
-    fn full_screen_and_a_chosen_delay_capture_immediately() {
+    fn a_delay_is_applied_to_the_mode_chosen_next() {
         let captured = CapturedImage {
             rgba: vec![0u8; 16],
             width: 2,
@@ -1184,20 +1207,31 @@ mod tests {
             outputs: vec![],
         };
         let mut st = OverlayState::new(captured, CaptureMode::Rect, 0, false, vec![]);
-
         assert!(matches!(
             st.update(OverlayMessage::ConfirmFullscreen),
             Some(OverlayOutcome::Selected(Selection::Full))
         ));
 
-        assert!(st.update(OverlayMessage::ToggleDelayMenu).is_none());
-        assert!(st.delay_menu);
-        assert!(st.update(OverlayMessage::SetDelay(0)).is_none());
-        assert!(!st.delay_menu);
-        assert!(matches!(
-            st.update(OverlayMessage::SetDelay(5)),
-            Some(OverlayOutcome::Recapture { delay_secs: 5 })
-        ));
+        assert!(st.update(OverlayMessage::SetDelay(3)).is_none());
+        st.update(OverlayMessage::PointerDown(Point::new(0.0, 0.0)));
+        assert!(st.drag_start.is_none());
+
+        for (message, expected) in [
+            (
+                OverlayMessage::SelectMode(CaptureMode::Rect),
+                CaptureMode::Rect,
+            ),
+            (
+                OverlayMessage::SelectMode(CaptureMode::Window),
+                CaptureMode::Window,
+            ),
+            (OverlayMessage::ConfirmFullscreen, CaptureMode::Fullscreen),
+        ] {
+            let Some(OverlayOutcome::Recapture { delay_secs, mode }) = st.update(message) else {
+                panic!("expected a countdown for {expected:?}");
+            };
+            assert_eq!((delay_secs, mode), (3, expected));
+        }
     }
 
     #[test]
