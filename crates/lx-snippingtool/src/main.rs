@@ -63,7 +63,8 @@ use tracing::{error, info, warn};
 
 #[cfg(target_os = "linux")]
 use crate::capture_wayland::{
-    capture_desktop_with_binding, PortalCaptureBackend, WaylandSourceBinding,
+    capture_desktop_with_binding, capture_window_session, open_window_session,
+    PortalCaptureBackend, WaylandScreencastSession, WaylandSourceBinding,
 };
 #[cfg(target_os = "linux")]
 use crate::capture_x11::{list_x11_windows, X11CaptureBackend};
@@ -411,6 +412,9 @@ enum AppMessage {
             String,
         >,
     ),
+    /// Janela escolhida no portal antes da contagem.
+    #[cfg(target_os = "linux")]
+    WindowAuthorized(AttemptId, Result<SharedWindowSession, String>),
     Overlay(OverlayMessage),
     Editor(EditorMessage),
     History(HistoryMessage),
@@ -436,6 +440,21 @@ enum AppMessage {
     WindowClosed(iced::window::Id),
 }
 
+/// Sessão de janela aberta no portal, guardada até o fim da contagem.
+/// Armazena: a sessão, retirada uma única vez | Principais métodos: `Debug::fmt`
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
+struct SharedWindowSession(Arc<std::sync::Mutex<Option<WaylandScreencastSession>>>);
+
+#[cfg(target_os = "linux")]
+impl std::fmt::Debug for SharedWindowSession {
+    /// Representação opaca da sessão para logs.
+    /// Input: `&self`, formatador | Output: `std::fmt::Result`
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("SharedWindowSession").finish()
+    }
+}
+
 /// Quadro congelado e o que o seletor precisa saber sobre a fonte.
 /// Armazena: imagem, suporte a janela e janelas enumeradas | Principais métodos: nenhum (tipo de dados).
 struct FrozenFrame {
@@ -445,7 +464,7 @@ struct FrozenFrame {
 }
 
 /// Núcleo de estado e lógica compartilhado entre os daemons `IcedApp` e `LayerShellApp`.
-/// Armazena: `phase`, `mode`, `delay_secs`, `config`, `store`, `windows`, `outputs`, `wayland_binding`, `coordinator`, `frame`, `preselected`, `origin`, `after`, `pending_clipboard`, `is_wayland`, `uses_layershell`, `system_dark`, `capture_lock`, `prepared_recording`, `active_recording`, `recording_tray`, `recording_tray_rx`, `native_delay`, `native_bar`, `native_bar_rx`, `native_done`, `native_done_rx`, `native_editor`, `native_editor_rx`, `native_history`, `native_history_rx` | Principais métodos: `new`, `initial_iced_task`, `update_core`, `view_core`, `open_editor_window`, `open_history_window`, `open_error_window`, `current_dark_theme`
+/// Armazena: `phase`, `mode`, `delay_secs`, `config`, `store`, `windows`, `outputs`, `wayland_binding`, `coordinator`, `frame`, `selection_delay`, `pending_selection`, `window_session`, `counted`, `preselected`, `origin`, `after`, `pending_clipboard`, `is_wayland`, `uses_layershell`, `system_dark`, `capture_lock`, `prepared_recording`, `active_recording`, `recording_tray`, `recording_tray_rx`, `native_delay`, `native_bar`, `native_bar_rx`, `native_done`, `native_done_rx`, `native_editor`, `native_editor_rx`, `native_history`, `native_history_rx` | Principais métodos: `new`, `initial_iced_task`, `update_core`, `view_core`, `open_editor_window`, `open_history_window`, `open_error_window`, `current_dark_theme`
 struct AppCore {
     phase: AppPhase,
     mode: CaptureMode,
@@ -459,6 +478,15 @@ struct AppCore {
     coordinator: CaptureCoordinator,
     /// Quadro congelado da tentativa em curso, mantido até a entrega.
     frame: Option<FrozenFrame>,
+    /// Atraso marcado no seletor, contado depois da próxima seleção.
+    selection_delay: u8,
+    /// Área já escolhida, à espera do quadro posterior à contagem.
+    pending_selection: Option<Selection>,
+    /// Janela escolhida no portal antes da contagem.
+    #[cfg(target_os = "linux")]
+    window_session: Option<SharedWindowSession>,
+    /// Indica que houve contagem, para o diálogo sair da tela antes da leitura.
+    counted: bool,
     /// Recorte já selecionado ao vivo, entregue na inicialização.
     preselected: Option<CapturedImage>,
     /// Origem da captura, que define o destino padrão.
@@ -524,6 +552,11 @@ impl AppCore {
             wayland_binding: None,
             coordinator: CaptureCoordinator::new(),
             frame: None,
+            selection_delay: 0,
+            pending_selection: None,
+            #[cfg(target_os = "linux")]
+            window_session: None,
+            counted: false,
             preselected: None,
             origin: EntryPoint::Window,
             after: None,
@@ -721,13 +754,33 @@ impl AppCore {
                     }
                 }
             }
+            #[cfg(target_os = "linux")]
+            AppMessage::WindowAuthorized(attempt, result) => {
+                if self.coordinator.attempt() != Some(attempt) {
+                    return Task::none();
+                }
+                match result {
+                    Ok(session) => {
+                        self.window_session = Some(session);
+                        self.dispatch_with(CaptureEvent::SourceReady(attempt), use_layershell)
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "window selection failed or cancelled");
+                        let failure = if err.to_ascii_lowercase().contains("cancelled") {
+                            CaptureFailure::Cancelled
+                        } else {
+                            CaptureFailure::Backend(err)
+                        };
+                        self.dispatch(CaptureEvent::Failed { attempt, failure })
+                    }
+                }
+            }
             AppMessage::Overlay(ov_msg) => {
                 let AppPhase::Overlay(overlay) = &mut self.phase else {
                     return Task::none();
                 };
-                // O atraso escolhido no seletor vale também para Nova captura.
                 if let OverlayMessage::SetDelay(secs) = ov_msg {
-                    self.delay_secs = secs;
+                    self.selection_delay = secs;
                 }
                 let outcome = overlay.update(ov_msg);
                 let attempt = self.coordinator.attempt();
@@ -740,10 +793,13 @@ impl AppCore {
                         }),
                         None => Task::none(),
                     },
-                    Some(OverlayOutcome::Recapture { delay_secs, mode }) => match attempt {
+                    Some(OverlayOutcome::Delayed {
+                        delay_secs,
+                        selection,
+                    }) => match attempt {
                         Some(attempt) => {
-                            self.mode = mode;
                             self.frame = None;
+                            self.pending_selection = Some(selection);
                             self.dispatch(CaptureEvent::DelayConfirmed {
                                 attempt,
                                 delay_secs,
@@ -754,9 +810,11 @@ impl AppCore {
                     },
                     Some(OverlayOutcome::CaptureWindowPortal) => {
                         let release = self.dispatch(CaptureEvent::Cancel);
+                        // O seletor em tela cheia esconderia a caixa de escolha do sistema.
+                        let close_old = self.close_all_windows_task();
                         self.mode = CaptureMode::Window;
-                        // A contagem, se houve, já aconteceu nesta captura.
-                        Task::batch([release, self.begin_capture(0)])
+                        // Com atraso, a janela é escolhida antes e a contagem vem depois.
+                        Task::batch([release, close_old, self.begin_capture(self.selection_delay)])
                     }
                     Some(OverlayOutcome::StartRecording {
                         target,
@@ -1944,11 +2002,16 @@ impl AppCore {
     /// Input: `delay_secs` da contagem | Output: tarefas dos efeitos iniciais.
     fn begin_capture(&mut self, delay_secs: u8) -> Task<AppMessage> {
         self.frame = None;
+        self.pending_selection = None;
+        self.counted = false;
         self.phase = AppPhase::Capturing;
         self.dispatch(CaptureEvent::Start(CaptureRequest {
             timing: EffectiveTiming::Frozen,
             delay_secs,
-            needs_authorization: false,
+            // Janela com atraso no Wayland: a escolha no portal vem antes da contagem.
+            needs_authorization: self.is_wayland
+                && self.mode == CaptureMode::Window
+                && delay_secs > 0,
             direct: self.mode == CaptureMode::Fullscreen,
         }))
     }
@@ -1970,7 +2033,11 @@ impl AppCore {
         }
         self.close_native_editor();
         let close_old = self.close_all_windows_task();
-        Task::batch([close_old, self.begin_capture(self.delay_secs)])
+        // Sem seletor, o atraso conta agora; com seletor, depois da seleção.
+        let no_overlay = self.mode == CaptureMode::Fullscreen
+            || (self.mode == CaptureMode::Window && self.is_wayland);
+        let delay = if no_overlay { self.selection_delay } else { 0 };
+        Task::batch([close_old, self.begin_capture(delay)])
     }
 
     /// Aplica um evento ao coordenador no runner padrão.
@@ -2013,10 +2080,7 @@ impl AppCore {
                 self.phase = AppPhase::Capturing;
                 self.close_native_delay();
                 let close_old = self.close_all_windows_task();
-                Task::batch([
-                    close_old,
-                    start_capture_task(self.mode, self.is_wayland, attempt),
-                ])
+                Task::batch([close_old, self.acquire_task(attempt)])
             }
             CaptureEffect::ShowOverlay(attempt) => self.show_overlay(attempt, use_layershell),
             CaptureEffect::RetireAll(_) => {
@@ -2025,6 +2089,11 @@ impl AppCore {
             }
             CaptureEffect::Release(_) => {
                 self.capture_lock = None;
+                // Uma sessão de janela não usada encerra junto com a conexão ao sair.
+                #[cfg(target_os = "linux")]
+                {
+                    self.window_session = None;
+                }
                 Task::none()
             }
             CaptureEffect::Deliver { attempt, selection } => {
@@ -2048,16 +2117,67 @@ impl AppCore {
                     other => self.open_error_window(other.to_string()),
                 }
             }
-            // A captura congelada não pede autorização própria: o portal cuida disso.
-            CaptureEffect::Authorize(attempt) => {
-                self.dispatch_with(CaptureEvent::SourceReady(attempt), use_layershell)
-            }
+            CaptureEffect::Authorize(attempt) => self.authorize(attempt, use_layershell),
         }
+    }
+
+    /// Abre a escolha de janela do sistema antes da contagem.
+    /// Input: tentativa e se o runner é layer-shell | Output: tarefa que devolve a sessão.
+    fn authorize(&mut self, attempt: AttemptId, use_layershell: bool) -> Task<AppMessage> {
+        #[cfg(target_os = "linux")]
+        {
+            let _ = use_layershell;
+            Task::perform(
+                async {
+                    open_window_session()
+                        .await
+                        .map(|session| {
+                            SharedWindowSession(Arc::new(std::sync::Mutex::new(Some(session))))
+                        })
+                        .map_err(|e| e.to_string())
+                },
+                move |res| AppMessage::WindowAuthorized(attempt, res),
+            )
+        }
+        #[cfg(not(target_os = "linux"))]
+        self.dispatch_with(CaptureEvent::SourceReady(attempt), use_layershell)
+    }
+
+    /// Lê o quadro da janela já escolhida ou da tela, esperando o diálogo de contagem sumir.
+    /// Input: tentativa | Output: tarefa que emite `CaptureReady`.
+    fn acquire_task(&mut self, attempt: AttemptId) -> Task<AppMessage> {
+        #[cfg(target_os = "linux")]
+        let session = self
+            .window_session
+            .take()
+            .and_then(|shared| shared.0.lock().ok().and_then(|mut slot| slot.take()));
+        // Depois de uma contagem, a animação de fechamento do diálogo não pode entrar no quadro.
+        let wait = Duration::from_millis(if self.counted { 300 } else { 0 });
+        #[cfg(target_os = "linux")]
+        if let Some(session) = session {
+            return Task::perform(
+                async move {
+                    tokio::time::sleep(wait).await;
+                    capture_window_session(session)
+                        .await
+                        .map(|image| (image, false, Vec::new(), None))
+                        .map_err(|e| e.to_string())
+                },
+                move |res| AppMessage::CaptureReady(attempt, res),
+            );
+        }
+        let (mode, is_wayland) = (self.mode, self.is_wayland);
+        if wait.is_zero() {
+            return start_capture_task(mode, is_wayland, attempt);
+        }
+        Task::perform(tokio::time::sleep(wait), |()| ())
+            .then(move |()| start_capture_task(mode, is_wayland, attempt))
     }
 
     /// Mostra a contagem regressiva no diálogo nativo ou em janela própria.
     /// Input: segundos | Output: tarefas do diálogo e do primeiro tique.
     fn start_countdown(&mut self, secs: u8) -> Task<AppMessage> {
+        self.counted = true;
         self.phase = AppPhase::DelayPill {
             remaining_secs: secs,
             using_native: false,
@@ -2085,6 +2205,17 @@ impl AppCore {
     /// Abre o seletor sobre o quadro congelado; sem escolha de janela no seletor, confirma tudo.
     /// Input: tentativa e se o runner é layer-shell | Output: tarefas das janelas ou da entrega.
     fn show_overlay(&mut self, attempt: AttemptId, use_layershell: bool) -> Task<AppMessage> {
+        // A área já foi escolhida antes da contagem: aplica sem reabrir o seletor.
+        if let Some(selection) = self.pending_selection.take() {
+            return self.dispatch_with(
+                CaptureEvent::Confirmed {
+                    attempt,
+                    selection,
+                    surfaces: Vec::new(),
+                },
+                use_layershell,
+            );
+        }
         let Some(frame) = &self.frame else {
             return Task::none();
         };
@@ -2105,8 +2236,7 @@ impl AppCore {
         let overlay = OverlayState::new(
             frame.image.clone(),
             self.mode,
-            // Qualquer contagem já aconteceu antes deste quadro.
-            0,
+            self.selection_delay,
             frame.supports_window,
             frame.windows.clone(),
         )

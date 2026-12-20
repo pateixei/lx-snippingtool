@@ -326,6 +326,31 @@ async fn capture_via_screencast(source_type: SourceType) -> Result<CapturedImage
 async fn capture_via_screencast_with_binding(
     source_type: SourceType,
 ) -> Result<(CapturedImage, WaylandSourceBinding), PlatformError> {
+    let session = open_screencast_session_with_options(source_type, CursorMode::Hidden).await?;
+    grab_frame_and_close(session, source_type).await
+}
+
+/// Abre a escolha de janela do sistema e mantém a sessão para capturar mais tarde.
+/// Input: nenhum | Output: sessão com a janela escolhida ou erro do portal.
+pub async fn open_window_session() -> Result<WaylandScreencastSession, PlatformError> {
+    open_screencast_session_with_options(SourceType::Window, CursorMode::Hidden).await
+}
+
+/// Captura o quadro atual da janela de uma sessão já aberta e encerra a sessão.
+/// Input: sessão de `open_window_session` | Output: imagem da janela ou erro.
+pub async fn capture_window_session(
+    session: WaylandScreencastSession,
+) -> Result<CapturedImage, PlatformError> {
+    let (image, _binding) = grab_frame_and_close(session, SourceType::Window).await?;
+    Ok(image)
+}
+
+/// Lê um quadro da sessão aberta, encerra o compartilhamento e monta a imagem.
+/// Input: sessão e tipo de fonte | Output: imagem e vínculo da fonte.
+async fn grab_frame_and_close(
+    session: WaylandScreencastSession,
+    source_type: SourceType,
+) -> Result<(CapturedImage, WaylandSourceBinding), PlatformError> {
     let WaylandScreencastSession {
         pw_fd,
         node_id,
@@ -337,7 +362,7 @@ async fn capture_via_screencast_with_binding(
         logical_size,
         session,
         ..
-    } = open_screencast_session_with_options(source_type, CursorMode::Hidden).await?;
+    } = session;
 
     let prefer_alpha = source_type == SourceType::Window;
     let frame_res = tokio::task::spawn_blocking(move || {
