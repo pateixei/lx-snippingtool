@@ -1,7 +1,7 @@
 //! Módulo: `icons`
 //! Objetivos: Fornecer ícones vetoriais SVG inspirados no Windows 11 e utilitários de renderização tintada no `iced`.
 //! Principais itens: constantes `ICON_*` e função `icon`.
-//! Última alteração: 2026-11-19
+//! Última alteração: 2026-12-19
 
 use iced::widget::svg;
 use iced::{Color, Length};
@@ -12,6 +12,7 @@ pub const ICON_WINDOW: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewB
 pub const ICON_FULLSCREEN: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M2.5 5.5V3h2.5M11 3h2.5v2.5M13.5 10.5V13H11M5 13H2.5v-2.5"/></svg>"#;
 pub const ICON_DELAY: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><circle cx="8" cy="8.5" r="5.2"/><path d="M8 5.8V8.8L10 10M6.5 1.8h3"/></svg>"#;
 pub const ICON_BACK: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9.5 3.5L5 8l4.5 4.5M5.5 8h7.5"/></svg>"#;
+pub const ICON_CHEVRON_DOWN: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6l4 4 4-4"/></svg>"#;
 pub const ICON_CLOSE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M4 4l8 8M12 4l-8 8"/></svg>"#;
 
 pub const ICON_PEN: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M11.5 2.5l2 2L5.5 12.5l-3 .7.7-3 8.3-7.7z"/></svg>"#;

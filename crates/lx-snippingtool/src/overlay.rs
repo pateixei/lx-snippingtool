@@ -189,6 +189,8 @@ impl OverlayState {
                 self.hovered_window = None;
                 if mode == CaptureMode::Record {
                     self.record_target = RecordTarget::Fullscreen;
+                } else if mode == CaptureMode::Fullscreen {
+                    return self.finish_fullscreen();
                 }
                 None
             }
@@ -469,8 +471,9 @@ impl OverlayState {
         match self.mode {
             CaptureMode::Freeform => "Desenhe o contorno · Esc cancela",
             CaptureMode::Window => "Clique na janela · Esc cancela",
-            CaptureMode::Fullscreen => "Clique ou tecle Enter para capturar a tela · Esc cancela",
-            CaptureMode::Rect | CaptureMode::Record => "Arraste para selecionar · Esc cancela",
+            CaptureMode::Rect | CaptureMode::Fullscreen | CaptureMode::Record => {
+                "Arraste para selecionar · Esc cancela"
+            }
         }
     }
 
@@ -607,7 +610,7 @@ impl OverlayState {
                 "Tela inteira",
                 self.mode == CaptureMode::Fullscreen,
                 palette,
-                OverlayMessage::SelectMode(CaptureMode::Fullscreen),
+                OverlayMessage::ConfirmFullscreen,
             );
             let record_btn = pill_icon_button(
                 icons::ICON_RECORD,
@@ -618,14 +621,15 @@ impl OverlayState {
             );
 
             let delay_label = if self.delay_secs == 0 {
-                "Atrasar ▾".to_string()
+                "Atrasar".to_string()
             } else {
-                format!("Atrasar: {} s ▾", self.delay_secs)
+                format!("Atrasar: {} s", self.delay_secs)
             };
             let delay_btn = button(
                 row![
                     icons::icon(icons::ICON_DELAY, 14.0, palette.fg),
                     text(delay_label).size(13),
+                    icons::icon(icons::ICON_CHEVRON_DOWN, 10.0, palette.fg),
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center),
@@ -911,19 +915,7 @@ impl<'a> canvas::Program<OverlayMessage> for OverlayCanvas<'a> {
             && self.state.drag_start.is_some()
             && self.state.drag_current.is_some();
 
-        if self.state.mode == CaptureMode::Fullscreen {
-            // Sem véu: o contorno mostra que a tela toda entra na captura.
-            let all = Path::rectangle(
-                IcedPoint::new(2.0, 2.0),
-                Size::new(bounds.width - 4.0, bounds.height - 4.0),
-            );
-            frame.stroke(
-                &all,
-                Stroke::default()
-                    .with_color(Color::from_rgb8(96, 165, 250))
-                    .with_width(4.0),
-            );
-        } else if !has_rect {
+        if !has_rect {
             // Dimmed backdrop over the frozen desktop.
             frame.fill_rectangle(
                 IcedPoint::ORIGIN,
@@ -1184,7 +1176,7 @@ mod tests {
     }
 
     #[test]
-    fn mode_buttons_arm_and_only_a_delay_or_the_screen_captures() {
+    fn full_screen_and_a_chosen_delay_capture_immediately() {
         let captured = CapturedImage {
             rgba: vec![0u8; 16],
             width: 2,
@@ -1193,11 +1185,8 @@ mod tests {
         };
         let mut st = OverlayState::new(captured, CaptureMode::Rect, 0, false, vec![]);
 
-        assert!(st
-            .update(OverlayMessage::SelectMode(CaptureMode::Fullscreen))
-            .is_none());
         assert!(matches!(
-            st.update(OverlayMessage::PointerDown(Point::new(1.0, 1.0))),
+            st.update(OverlayMessage::ConfirmFullscreen),
             Some(OverlayOutcome::Selected(Selection::Full))
         ));
 
