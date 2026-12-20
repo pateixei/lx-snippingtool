@@ -1,12 +1,13 @@
 //! Módulo: `overlay`
 //! Objetivos: Exibir o overlay congelado multimonitor de seleção visual (retângulo, livre, janela, tela cheia) e a barra flutuante de Nível 1 e Nível 2 para iniciar captura de imagem ou gravação de vídeo.
-//! Principais itens: `RecordTarget`, `OverlayMessage`, `OverlayOutcome`, `OverlayState`, `OverlayCanvas`, `crop_captured_selection`
-//! Última alteração: 2026-11-20
+//! Principais itens: `RecordTarget`, `OverlayMessage`, `OverlayOutcome`, `OverlayState`, `OverlayCanvas`, `crop_selection`, `crop_captured_selection`
+//! Última alteração: 2026-12-19
 
 use iced::mouse;
 use iced::widget::canvas::{self, Frame, Geometry, Path, Stroke};
 use iced::widget::{button, container, image, row, stack, text, Column, Container};
 use iced::{event, Alignment, Color, Element, Length, Point as IcedPoint, Rectangle, Size};
+use lx_snip_core::capture::Selection;
 use lx_snip_core::config::CaptureMode;
 use lx_snip_core::platform::{CapturedImage, OutputGeometry, WindowBounds};
 use lx_snip_core::scene::{Point, Rect};
@@ -28,7 +29,7 @@ pub enum RecordTarget {
 }
 
 /// Mensagens de interação emitidas pelos controles da barra e pelo canvas do overlay.
-/// Armazena: variantes `SelectMode`, `BackToLevel1`, `SelectRecordTarget`, `StartRecordNow`, `ToggleSystemAudio`, `ToggleMic`, `SetDelay`, `PointerDown`, `PointerMove`, `PointerUp`, `ConfirmFullscreen`, `Cancel` | Principais métodos: nenhum (tipo de mensagem)
+/// Armazena: variantes `SelectMode`, `BackToLevel1`, `SelectRecordTarget`, `StartRecordNow`, `ToggleSystemAudio`, `ToggleMic`, `SetDelay`, `PointerDown`, `PointerMove`, `PointerUp`, `ConfirmFullscreen`, `Recapture`, `Cancel` | Principais métodos: nenhum (tipo de mensagem)
 #[derive(Debug, Clone)]
 pub enum OverlayMessage {
     /// Switch active capture mode in the Level 1 floating pill toolbar.
@@ -53,22 +54,22 @@ pub enum OverlayMessage {
     PointerUp(Point),
     /// Immediately capture the full desktop screenshot.
     ConfirmFullscreen,
+    /// Discard the frozen frame and take another one after the chosen delay.
+    Recapture,
     /// Cancel capture and close the overlay.
     Cancel,
 }
 
 /// Resultado final devolvido por `OverlayState::update` quando a seleção termina ou é cancelada.
-/// Armazena: variantes `Captured`, `CaptureWindowPortal`, `StartRecording` e `Cancelled` | Principais métodos: nenhum (enumeração de resultado)
+/// Armazena: variantes `Selected`, `Recapture`, `CaptureWindowPortal`, `StartRecording` e `Cancelled` | Principais métodos: nenhum (enumeração de resultado)
 #[derive(Debug, Clone)]
 pub enum OverlayOutcome {
-    /// Selection completed: cropped straight RGBA8 buffer + `(width, height)`.
-    Captured {
-        /// Straight RGBA8 pixel buffer.
-        rgba: Vec<u8>,
-        /// Width in pixels.
-        width: u32,
-        /// Height in pixels.
-        height: u32,
+    /// Selection completed, in pixel coordinates of the frozen frame.
+    Selected(Selection),
+    /// User asked for a new frame after `delay_secs`.
+    Recapture {
+        /// Countdown before the new frame, in seconds.
+        delay_secs: u8,
     },
     /// User chose `Janela` on Wayland: close overlay and invoke the Wayland portal window picker.
     CaptureWindowPortal,
@@ -360,6 +361,11 @@ impl OverlayState {
                 CaptureMode::Window | CaptureMode::Fullscreen => None,
             },
             OverlayMessage::ConfirmFullscreen => self.finish_fullscreen(),
+            OverlayMessage::Recapture => {
+                (self.delay_secs > 0).then_some(OverlayOutcome::Recapture {
+                    delay_secs: self.delay_secs,
+                })
+            }
             OverlayMessage::Cancel => Some(OverlayOutcome::Cancelled),
         }
     }
@@ -379,25 +385,23 @@ impl OverlayState {
         })
     }
 
-    /// Conclui a captura retornando a imagem inteira sem recorte para o modo tela cheia.
-    /// Input: `&self` | Output: `Option<OverlayOutcome>` com `OverlayOutcome::Captured`
+    /// Conclui a seleção com o quadro inteiro, sem recorte.
+    /// Input: `&self` | Output: `Some(OverlayOutcome::Selected(Selection::Full))`
     fn finish_fullscreen(&self) -> Option<OverlayOutcome> {
-        Some(OverlayOutcome::Captured {
-            rgba: self.captured.rgba.clone(),
-            width: self.captured.width,
-            height: self.captured.height,
-        })
+        Some(OverlayOutcome::Selected(Selection::Full))
     }
 
-    /// Recorta a região retangular ou poligonal selecionada da imagem capturada e devolve o resultado.
+    /// Conclui uma seleção retangular ou de laço, recusando áreas vazias.
     /// Input: `&self`, `rect` (`Rect`), `lasso` (`Option<&[Point]>`) | Output: `Option<OverlayOutcome>` ou `None` se a área for vazia
     fn finish_rect(&self, rect: Rect, lasso: Option<&[Point]>) -> Option<OverlayOutcome> {
-        let (rgba, width, height) = crop_captured_selection(&self.captured, rect, lasso).ok()?;
-        Some(OverlayOutcome::Captured {
-            rgba,
-            width,
-            height,
-        })
+        let area = rect.clamp(self.captured.width as f32, self.captured.height as f32);
+        if area.width <= 0.0 || area.height <= 0.0 {
+            return None;
+        }
+        Some(OverlayOutcome::Selected(match lasso {
+            Some(points) => Selection::Lasso(points.to_vec()),
+            None => Selection::Rect(rect),
+        }))
     }
 
     /// Monta a árvore de interface do overlay para a geometria do monitor especificado ou desktop completo.
@@ -613,9 +617,16 @@ impl OverlayState {
             .style(overlay_pill_btn(false, palette))
             .on_press(OverlayMessage::SetDelay(next_delay));
 
-            row![rect_btn, free_btn, window_btn, full_btn, record_btn, delay_btn, cancel_btn]
-                .spacing(6)
-                .align_y(Alignment::Center)
+            let mut bar = row![rect_btn, free_btn, window_btn, full_btn, record_btn, delay_btn];
+            if self.delay_secs > 0 {
+                let recapture_btn =
+                    button(text(format!("Capturar em {}s", self.delay_secs)).size(13))
+                        .padding([6, 12])
+                        .style(overlay_pill_btn(true, palette))
+                        .on_press(OverlayMessage::Recapture);
+                bar = bar.push(recapture_btn);
+            }
+            bar.push(cancel_btn).spacing(6).align_y(Alignment::Center)
         };
 
         Container::new(Column::new().push(bar))
@@ -974,6 +985,23 @@ impl<'a> canvas::Program<OverlayMessage> for OverlayCanvas<'a> {
     }
 }
 
+/// Recorta do quadro congelado a área de uma seleção confirmada.
+/// Input: quadro e `Selection` | Output: `(rgba, largura, altura)` ou erro para área vazia ou
+/// seleção de janela, cujos limites não vêm do quadro.
+pub fn crop_selection(
+    captured: &CapturedImage,
+    selection: &Selection,
+) -> Result<(Vec<u8>, u32, u32), String> {
+    match selection {
+        Selection::Full => Ok((captured.rgba.clone(), captured.width, captured.height)),
+        Selection::Rect(rect) => crop_captured_selection(captured, *rect, None),
+        Selection::Lasso(points) => {
+            crop_captured_selection(captured, bounding_box(points), Some(points))
+        }
+        Selection::Window(_) => Err("window selection has no bounds in the frame".to_string()),
+    }
+}
+
 /// Recorta `captured` para `rect` e, se `lasso` for fornecido, aplica máscara poligonal tornando transparente (`alpha = 0`) o exterior.
 /// Input: `captured` (`&CapturedImage`), `rect` (`Rect`), `lasso` (`Option<&[Point]>`) | Output: `Result<(Vec<u8>, u32, u32), String>` com RGBA recortado e dimensões
 pub fn crop_captured_selection(
@@ -1080,6 +1108,52 @@ mod tests {
         let out_idx = 4;
         assert_eq!(cropped[out_idx], 255);
         assert_eq!(cropped[out_idx + 3], 255);
+    }
+
+    #[test]
+    fn selections_are_returned_and_cropped_from_the_frozen_frame() {
+        let mut rgba = vec![0u8; 20 * 10 * 4];
+        rgba[(3 * 20 + 2) * 4] = 9;
+        let captured = CapturedImage {
+            rgba,
+            width: 20,
+            height: 10,
+            outputs: vec![],
+        };
+        let mut st = OverlayState::new(captured.clone(), CaptureMode::Rect, 0, false, vec![]);
+        st.update(OverlayMessage::PointerDown(Point::new(2.0, 3.0)));
+        let outcome = st.update(OverlayMessage::PointerUp(Point::new(8.0, 9.0)));
+        let Some(OverlayOutcome::Selected(selection)) = outcome else {
+            panic!("expected a selection, got {outcome:?}");
+        };
+        let (pixels, width, height) = crop_selection(&captured, &selection).unwrap();
+        assert_eq!((width, height, pixels[0]), (6, 6, 9));
+
+        let lasso = Selection::Lasso(vec![
+            Point::new(0.0, 0.0),
+            Point::new(10.0, 0.0),
+            Point::new(0.0, 10.0),
+        ]);
+        let (_, width, height) = crop_selection(&captured, &lasso).unwrap();
+        assert_eq!((width, height), (10, 10));
+        assert!(crop_selection(&captured, &Selection::Window(1)).is_err());
+    }
+
+    #[test]
+    fn recapture_needs_a_chosen_delay() {
+        let captured = CapturedImage {
+            rgba: vec![0u8; 16],
+            width: 2,
+            height: 2,
+            outputs: vec![],
+        };
+        let mut st = OverlayState::new(captured, CaptureMode::Rect, 0, false, vec![]);
+        assert!(st.update(OverlayMessage::Recapture).is_none());
+        st.update(OverlayMessage::SetDelay(5));
+        assert!(matches!(
+            st.update(OverlayMessage::Recapture),
+            Some(OverlayOutcome::Recapture { delay_secs: 5 })
+        ));
     }
 
     #[test]

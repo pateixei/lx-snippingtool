@@ -1,6 +1,6 @@
 //! Módulo: `main`
-//! Objetivos: Ponto de entrada do binário `lx-snippingtool`, gerenciando parsing de CLI, trava de instância única, despacho entre runners (`iced::daemon` no X11/GNOME/Windows e `iced_layershell` no KDE/wlroots), integração opcional com GTK4/Libadwaita no Linux, bandeja/atalho global (`--tray`), abertura de pasta salva e manutenção de clipboard/notificação pós-saída.
-//! Principais itens: `Cli`, `CliTiming`, `CliAfter`, `delivery_plan`, `editor_from_reader`, `resolve_live`, `AppPhase`, `AppMessage`, `AppCore`, `IcedApp`, `LayerShellApp` (Linux), `open_saved_folder` e `main`
+//! Objetivos: Ponto de entrada do binário `lx-snippingtool`, gerenciando parsing de CLI, trava de instância única, despacho entre runners (`iced::daemon` no X11/GNOME/Windows e `iced_layershell` no KDE/wlroots), integração opcional com GTK4/Libadwaita no Linux, bandeja/atalho global (`--tray`), abertura de pasta salva execução dos efeitos do coordenador de captura congelada e manutenção de clipboard/notificação pós-saída.
+//! Principais itens: `Cli`, `CliTiming`, `CliAfter`, `delivery_plan`, `editor_from_reader`, `resolve_live`, `FrozenFrame`, `try_capture_lock`, `AppPhase`, `AppMessage`, `AppCore`, `IcedApp`, `LayerShellApp` (Linux), `open_saved_folder` e `main`
 //! Última alteração: 2026-12-19
 
 #![cfg_attr(
@@ -48,10 +48,13 @@ use iced_layershell::reexport::{Anchor, KeyboardInteractivity, Layer};
 use iced_layershell::settings::LayerShellSettings;
 #[cfg(target_os = "linux")]
 use iced_layershell::{to_layer_message, WindowInfoMarker};
-use lx_snip_core::capture::{CaptureTiming, EffectiveTiming, LiveSupport};
+use lx_snip_core::capture::{
+    AttemptId, CaptureFailure, CaptureTiming, EffectiveTiming, LiveSupport, Selection,
+};
 use lx_snip_core::config::{load_or_default, AppConfig, CaptureMode};
 use lx_snip_core::delivery::{resolve, AfterCapture, DeliveryPlan, DeliveryRequest, EntryPoint};
 use lx_snip_core::export::{encode_rgba, render_and_export, ExportFormat};
+use lx_snip_core::flow::{CaptureCoordinator, CaptureEffect, CaptureEvent, CaptureRequest};
 use lx_snip_core::platform::{CaptureBackend, CapturedImage, OutputGeometry, WindowBounds};
 use lx_snip_core::scene::Point;
 use lx_snip_core::storage::SnipStore;
@@ -397,6 +400,7 @@ enum AppMessage {
     NativeDelayCancelled,
     Cancel,
     CaptureReady(
+        AttemptId,
         Result<
             (
                 CapturedImage,
@@ -432,8 +436,16 @@ enum AppMessage {
     WindowClosed(iced::window::Id),
 }
 
+/// Quadro congelado e o que o seletor precisa saber sobre a fonte.
+/// Armazena: imagem, suporte a janela e janelas enumeradas | Principais métodos: nenhum (tipo de dados).
+struct FrozenFrame {
+    image: CapturedImage,
+    supports_window: bool,
+    windows: Vec<WindowBounds>,
+}
+
 /// Núcleo de estado e lógica compartilhado entre os daemons `IcedApp` e `LayerShellApp`.
-/// Armazena: `phase`, `mode`, `delay_secs`, `config`, `store`, `windows`, `outputs`, `wayland_binding`, `preselected`, `origin`, `after`, `pending_clipboard`, `is_wayland`, `system_dark`, `capture_lock`, `prepared_recording`, `active_recording`, `recording_tray`, `recording_tray_rx`, `native_delay`, `native_bar`, `native_bar_rx`, `native_done`, `native_done_rx`, `native_editor`, `native_editor_rx`, `native_history`, `native_history_rx` | Principais métodos: `new`, `initial_iced_task`, `update_core`, `view_core`, `open_editor_window`, `open_history_window`, `open_error_window`, `current_dark_theme`
+/// Armazena: `phase`, `mode`, `delay_secs`, `config`, `store`, `windows`, `outputs`, `wayland_binding`, `coordinator`, `frame`, `preselected`, `origin`, `after`, `pending_clipboard`, `is_wayland`, `uses_layershell`, `system_dark`, `capture_lock`, `prepared_recording`, `active_recording`, `recording_tray`, `recording_tray_rx`, `native_delay`, `native_bar`, `native_bar_rx`, `native_done`, `native_done_rx`, `native_editor`, `native_editor_rx`, `native_history`, `native_history_rx` | Principais métodos: `new`, `initial_iced_task`, `update_core`, `view_core`, `open_editor_window`, `open_history_window`, `open_error_window`, `current_dark_theme`
 struct AppCore {
     phase: AppPhase,
     mode: CaptureMode,
@@ -443,6 +455,10 @@ struct AppCore {
     windows: HashMap<iced::window::Id, WindowInfo>,
     outputs: Vec<OutputGeometry>,
     wayland_binding: Option<WaylandSourceBinding>,
+    /// Coordenador da captura congelada.
+    coordinator: CaptureCoordinator,
+    /// Quadro congelado da tentativa em curso, mantido até a entrega.
+    frame: Option<FrozenFrame>,
     /// Recorte já selecionado ao vivo, entregue na inicialização.
     preselected: Option<CapturedImage>,
     /// Origem da captura, que define o destino padrão.
@@ -452,6 +468,8 @@ struct AppCore {
     #[cfg(not(target_os = "linux"))]
     pending_clipboard: Arc<Mutex<Option<ClipboardJob>>>,
     is_wayland: bool,
+    /// Indica o runner layer-shell, que abre o seletor por superfície própria.
+    uses_layershell: bool,
     system_dark: bool,
     capture_lock: Option<File>,
     prepared_recording: Option<SharedPreparedRecording>,
@@ -504,12 +522,15 @@ impl AppCore {
             windows: HashMap::new(),
             outputs: Vec::new(),
             wayland_binding: None,
+            coordinator: CaptureCoordinator::new(),
+            frame: None,
             preselected: None,
             origin: EntryPoint::Window,
             after: None,
             #[cfg(not(target_os = "linux"))]
             pending_clipboard,
             is_wayland,
+            uses_layershell: false,
             system_dark,
             capture_lock,
             prepared_recording: None,
@@ -531,31 +552,6 @@ impl AppCore {
     /// Dispara as janelas e tarefas assíncronas iniciais ao subir o runner `iced::daemon`.
     /// Input: `&mut self` | Output: `Task<AppMessage>` de boot
     fn initial_iced_task(&mut self) -> Task<AppMessage> {
-        let initial_delay = match &self.phase {
-            AppPhase::DelayPill { remaining_secs, .. } => Some(*remaining_secs),
-            _ => None,
-        };
-        if let Some(secs) = initial_delay {
-            if native_ui::should_use_native_gtk() {
-                if let Ok((handle, rx)) = native_ui::spawn_delay_dialog(secs) {
-                    if let AppPhase::DelayPill { using_native, .. } = &mut self.phase {
-                        *using_native = true;
-                    }
-                    self.native_delay = Some(handle);
-                    return Task::batch([schedule_delay_tick(), listen_native_delay(rx)]);
-                }
-            }
-            let (id, open_task) = iced::window::open(iced::window::Settings {
-                size: Size::new(280.0, 68.0),
-                decorations: true,
-                resizable: false,
-                level: iced::window::Level::AlwaysOnTop,
-                ..Default::default()
-            });
-            self.windows.insert(id, WindowInfo::DelayPill);
-            return Task::batch([open_task.discard(), schedule_delay_tick()]);
-        }
-
         let startup_err = match &self.phase {
             AppPhase::Error(err) => Some(err.clone()),
             _ => None,
@@ -579,7 +575,7 @@ impl AppCore {
             return self.handle_captured_rgba(image.rgba, image.width, image.height);
         }
         match &self.phase {
-            AppPhase::Capturing => start_capture_task(self.mode, self.is_wayland),
+            AppPhase::Capturing => self.begin_capture(self.delay_secs),
             AppPhase::DelayPill { .. }
             | AppPhase::Editor(_)
             | AppPhase::History(_)
@@ -606,18 +602,17 @@ impl AppCore {
                         }
                         return schedule_delay_tick();
                     }
-                    self.phase = AppPhase::Capturing;
-                    self.close_native_delay();
-                    let close_all = self.close_all_windows_task();
-                    let cap = start_capture_task(self.mode, self.is_wayland);
-                    return Task::batch([close_all, cap]);
+                    if let Some(attempt) = self.coordinator.attempt() {
+                        return self.dispatch(CaptureEvent::DelayElapsed(attempt));
+                    }
                 }
                 Task::none()
             }
             AppMessage::NativeDelayCancelled => {
                 if matches!(self.phase, AppPhase::DelayPill { .. }) {
                     self.close_native_delay();
-                    return iced::exit();
+                    let release = self.dispatch(CaptureEvent::Cancel);
+                    return Task::batch([release, iced::exit()]);
                 }
                 Task::none()
             }
@@ -637,7 +632,8 @@ impl AppCore {
                     self.close_native_delay();
                     self.close_native_editor();
                     self.close_native_history();
-                    self.discard_recording_task()
+                    let release = self.dispatch(CaptureEvent::Cancel);
+                    Task::batch([release, self.discard_recording_task()])
                 }
             }
             AppMessage::ConfirmKey => {
@@ -699,69 +695,73 @@ impl AppCore {
                 }
                 Task::none()
             }
-            AppMessage::CaptureReady(res) => match res {
-                Ok((captured, supports_window, x11_windows, wayland_binding)) => {
-                    self.wayland_binding = wayland_binding;
-                    if (self.mode == CaptureMode::Window && !supports_window)
-                        || self.mode == CaptureMode::Fullscreen
-                    {
-                        return self.handle_captured_rgba(
-                            captured.rgba,
-                            captured.width,
-                            captured.height,
-                        );
+            AppMessage::CaptureReady(attempt, res) => {
+                // Resposta de uma tentativa cancelada ou substituída é descartada.
+                if self.coordinator.attempt() != Some(attempt) {
+                    return Task::none();
+                }
+                match res {
+                    Ok((image, supports_window, windows, wayland_binding)) => {
+                        self.wayland_binding = wayland_binding;
+                        self.frame = Some(FrozenFrame {
+                            image,
+                            supports_window,
+                            windows,
+                        });
+                        self.dispatch_with(CaptureEvent::FrameReady(attempt), use_layershell)
                     }
-
-                    self.outputs = captured.outputs.clone();
-                    let overlay = OverlayState::new(
-                        captured,
-                        self.mode,
-                        self.delay_secs,
-                        supports_window,
-                        x11_windows,
-                    )
-                    .with_dark_theme(self.system_dark);
-                    self.phase = AppPhase::Overlay(overlay);
-
-                    if use_layershell {
-                        // Layer-shell overlay windows are opened via LayerMsg::NewLayerShell in LayerShellApp.
-                        Task::none()
-                    } else {
-                        self.open_iced_overlay_windows()
+                    Err(err) => {
+                        warn!(error = %err, "capture failed or cancelled");
+                        let failure = if err.to_ascii_lowercase().contains("cancelled") {
+                            CaptureFailure::Cancelled
+                        } else {
+                            CaptureFailure::Backend(err)
+                        };
+                        self.dispatch(CaptureEvent::Failed { attempt, failure })
                     }
                 }
-                Err(err) => {
-                    warn!(error = %err, "capture failed or cancelled");
-                    self.capture_lock = None;
-                    if err.to_ascii_lowercase().contains("cancelled") {
-                        iced::exit()
-                    } else {
-                        self.open_error_window(err)
-                    }
-                }
-            },
+            }
             AppMessage::Overlay(ov_msg) => {
                 let AppPhase::Overlay(overlay) = &mut self.phase else {
                     return Task::none();
                 };
-                match overlay.update(ov_msg) {
-                    Some(OverlayOutcome::Captured {
-                        rgba,
-                        width,
-                        height,
-                    }) => self.handle_captured_rgba(rgba, width, height),
+                let outcome = overlay.update(ov_msg);
+                // O atraso escolhido vale também para a próxima captura.
+                self.delay_secs = overlay.delay_secs;
+                let attempt = self.coordinator.attempt();
+                match outcome {
+                    Some(OverlayOutcome::Selected(selection)) => match attempt {
+                        Some(attempt) => self.dispatch(CaptureEvent::Confirmed {
+                            attempt,
+                            selection,
+                            surfaces: Vec::new(),
+                        }),
+                        None => Task::none(),
+                    },
+                    Some(OverlayOutcome::Recapture { delay_secs }) => match attempt {
+                        Some(attempt) => {
+                            self.frame = None;
+                            self.dispatch(CaptureEvent::DelayConfirmed {
+                                attempt,
+                                delay_secs,
+                                surfaces: Vec::new(),
+                            })
+                        }
+                        None => Task::none(),
+                    },
                     Some(OverlayOutcome::CaptureWindowPortal) => {
-                        let close_old = self.close_all_windows_task();
+                        let release = self.dispatch(CaptureEvent::Cancel);
                         self.mode = CaptureMode::Window;
-                        self.phase = AppPhase::Capturing;
-                        Task::batch([close_old, start_capture_task(self.mode, self.is_wayland)])
+                        // A contagem, se houve, já aconteceu nesta captura.
+                        Task::batch([release, self.begin_capture(0)])
                     }
                     Some(OverlayOutcome::StartRecording {
                         target,
                         with_system_audio,
                         with_mic,
                     }) => {
-                        self.capture_lock = None;
+                        let release = self.dispatch(CaptureEvent::Cancel);
+                        self.frame = None;
                         let close_old = self.close_all_windows_task();
                         self.phase = AppPhase::StartingRecording;
                         let is_wayland = self.is_wayland;
@@ -783,9 +783,12 @@ impl AppCore {
                             },
                             AppMessage::RecordingPrepared,
                         );
-                        Task::batch([close_old, prepare_task])
+                        Task::batch([release, close_old, prepare_task])
                     }
-                    Some(OverlayOutcome::Cancelled) => iced::exit(),
+                    Some(OverlayOutcome::Cancelled) => {
+                        let release = self.dispatch(CaptureEvent::Cancel);
+                        Task::batch([release, iced::exit()])
+                    }
                     None => Task::none(),
                 }
             }
@@ -816,12 +819,7 @@ impl AppCore {
                         }
                         Task::none()
                     }
-                    Some(EditorAction::NewCapture) => {
-                        self.close_native_editor();
-                        let close_old = self.close_all_windows_task();
-                        self.phase = AppPhase::Capturing;
-                        Task::batch([close_old, start_capture_task(self.mode, self.is_wayland)])
-                    }
+                    Some(EditorAction::NewCapture) => self.new_capture(),
                     Some(EditorAction::OpenHistory) => self.open_history_window(),
                     Some(EditorAction::RunSaveAs {
                         base_rgba,
@@ -960,11 +958,9 @@ impl AppCore {
                         )
                     }
                     native_ui::NativeEditorEvent::NewCapture => {
-                        rearm = false;
-                        self.close_native_editor();
-                        let close_old = self.close_all_windows_task();
-                        self.phase = AppPhase::Capturing;
-                        Task::batch([close_old, start_capture_task(self.mode, self.is_wayland)])
+                        let task = self.new_capture();
+                        rearm = self.native_editor.is_some();
+                        task
                     }
                     native_ui::NativeEditorEvent::OpenHistory => {
                         rearm = false;
@@ -1941,10 +1937,186 @@ impl AppCore {
         Task::batch([close_bars, stop_task])
     }
 
+    /// Começa uma tentativa congelada pelo coordenador.
+    /// Input: `delay_secs` da contagem | Output: tarefas dos efeitos iniciais.
+    fn begin_capture(&mut self, delay_secs: u8) -> Task<AppMessage> {
+        self.frame = None;
+        self.phase = AppPhase::Capturing;
+        self.dispatch(CaptureEvent::Start(CaptureRequest {
+            timing: EffectiveTiming::Frozen,
+            delay_secs,
+            needs_authorization: false,
+            direct: self.mode == CaptureMode::Fullscreen,
+        }))
+    }
+
+    /// Inicia outra captura a partir do editor, sem fechá-lo se já houver captura em outro processo.
+    /// Input: nenhum | Output: tarefas da nova tentativa, ou nenhuma com aviso no editor.
+    fn new_capture(&mut self) -> Task<AppMessage> {
+        if self.capture_lock.is_none() {
+            self.capture_lock = try_capture_lock();
+        }
+        if self.capture_lock.is_none() {
+            if let AppPhase::Editor(editor) = &mut self.phase {
+                editor.status_text = Some("Another capture is active".to_string());
+                if let Some(handle) = &self.native_editor {
+                    handle.sync_scene(&editor.scene, editor.status_text.as_deref());
+                }
+            }
+            return Task::none();
+        }
+        self.close_native_editor();
+        let close_old = self.close_all_windows_task();
+        Task::batch([close_old, self.begin_capture(self.delay_secs)])
+    }
+
+    /// Aplica um evento ao coordenador no runner padrão.
+    /// Input: `CaptureEvent` | Output: tarefas dos efeitos pedidos.
+    fn dispatch(&mut self, event: CaptureEvent) -> Task<AppMessage> {
+        self.dispatch_with(event, self.uses_layershell)
+    }
+
+    /// Aplica um evento ao coordenador e executa em ordem os efeitos pedidos.
+    /// Input: `CaptureEvent` e se o runner é layer-shell | Output: lote com as tarefas dos efeitos.
+    fn dispatch_with(&mut self, event: CaptureEvent, use_layershell: bool) -> Task<AppMessage> {
+        let effects = self.coordinator.reduce(event);
+        let tasks: Vec<_> = effects
+            .into_iter()
+            .map(|effect| self.run_effect(effect, use_layershell))
+            .collect();
+        Task::batch(tasks)
+    }
+
+    /// Executa um efeito do coordenador sobre janelas, fonte, trava e entrega.
+    /// Input: `CaptureEffect` e se o runner é layer-shell | Output: tarefa resultante.
+    fn run_effect(&mut self, effect: CaptureEffect, use_layershell: bool) -> Task<AppMessage> {
+        match effect {
+            CaptureEffect::Prepare(attempt) => {
+                if self.capture_lock.is_none() {
+                    self.capture_lock = try_capture_lock();
+                }
+                let event = if self.capture_lock.is_some() {
+                    CaptureEvent::HostReady(attempt)
+                } else {
+                    CaptureEvent::Failed {
+                        attempt,
+                        failure: CaptureFailure::Backend("another capture is active".to_string()),
+                    }
+                };
+                self.dispatch_with(event, use_layershell)
+            }
+            CaptureEffect::StartCountdown { secs, .. } => self.start_countdown(secs),
+            CaptureEffect::Acquire(attempt) => {
+                self.phase = AppPhase::Capturing;
+                self.close_native_delay();
+                let close_old = self.close_all_windows_task();
+                Task::batch([
+                    close_old,
+                    start_capture_task(self.mode, self.is_wayland, attempt),
+                ])
+            }
+            CaptureEffect::ShowOverlay(attempt) => self.show_overlay(attempt, use_layershell),
+            CaptureEffect::RetireAll(_) => {
+                self.close_native_delay();
+                self.close_all_windows_task()
+            }
+            CaptureEffect::Release(_) => {
+                self.capture_lock = None;
+                Task::none()
+            }
+            CaptureEffect::Deliver { attempt, selection } => {
+                let cropped = self
+                    .frame
+                    .take()
+                    .ok_or_else(|| "no frozen frame".to_string())
+                    .and_then(|frame| overlay::crop_selection(&frame.image, &selection));
+                let task = match cropped {
+                    Ok((rgba, width, height)) => self.handle_captured_rgba(rgba, width, height),
+                    Err(err) => self.open_error_window(err),
+                };
+                let done = self.dispatch_with(CaptureEvent::Delivered(attempt), use_layershell);
+                Task::batch([task, done])
+            }
+            CaptureEffect::ReportFailure { failure, .. } => {
+                self.frame = None;
+                match failure {
+                    CaptureFailure::Cancelled => iced::exit(),
+                    CaptureFailure::Backend(message) => self.open_error_window(message),
+                    other => self.open_error_window(other.to_string()),
+                }
+            }
+            // A captura congelada não pede autorização própria: o portal cuida disso.
+            CaptureEffect::Authorize(attempt) => {
+                self.dispatch_with(CaptureEvent::SourceReady(attempt), use_layershell)
+            }
+        }
+    }
+
+    /// Mostra a contagem regressiva no diálogo nativo ou em janela própria.
+    /// Input: segundos | Output: tarefas do diálogo e do primeiro tique.
+    fn start_countdown(&mut self, secs: u8) -> Task<AppMessage> {
+        self.phase = AppPhase::DelayPill {
+            remaining_secs: secs,
+            using_native: false,
+        };
+        if native_ui::should_use_native_gtk() {
+            if let Ok((handle, rx)) = native_ui::spawn_delay_dialog(secs) {
+                if let AppPhase::DelayPill { using_native, .. } = &mut self.phase {
+                    *using_native = true;
+                }
+                self.native_delay = Some(handle);
+                return Task::batch([schedule_delay_tick(), listen_native_delay(rx)]);
+            }
+        }
+        let (id, open_task) = iced::window::open(iced::window::Settings {
+            size: Size::new(280.0, 68.0),
+            decorations: true,
+            resizable: false,
+            level: iced::window::Level::AlwaysOnTop,
+            ..Default::default()
+        });
+        self.windows.insert(id, WindowInfo::DelayPill);
+        Task::batch([open_task.discard(), schedule_delay_tick()])
+    }
+
+    /// Abre o seletor sobre o quadro congelado; sem escolha de janela no seletor, confirma tudo.
+    /// Input: tentativa e se o runner é layer-shell | Output: tarefas das janelas ou da entrega.
+    fn show_overlay(&mut self, attempt: AttemptId, use_layershell: bool) -> Task<AppMessage> {
+        let Some(frame) = &self.frame else {
+            return Task::none();
+        };
+        if self.mode == CaptureMode::Window && !frame.supports_window {
+            return self.dispatch_with(
+                CaptureEvent::Confirmed {
+                    attempt,
+                    selection: Selection::Full,
+                    surfaces: Vec::new(),
+                },
+                use_layershell,
+            );
+        }
+        self.outputs = frame.image.outputs.clone();
+        let overlay = OverlayState::new(
+            frame.image.clone(),
+            self.mode,
+            self.delay_secs,
+            frame.supports_window,
+            frame.windows.clone(),
+        )
+        .with_dark_theme(self.system_dark);
+        self.phase = AppPhase::Overlay(overlay);
+        if use_layershell {
+            // A superfície layer-shell é aberta por `LayerShellApp::update`.
+            Task::none()
+        } else {
+            self.open_iced_overlay_windows()
+        }
+    }
+
     /// Libera a trava de captura, aplica políticas independentes de histórico/auto-cópia da captura original e abre o editor.
     /// Input: `&mut self`, `rgba` (`Vec<u8>`), `width` (`u32`), `height` (`u32`) | Output: `Task<AppMessage>` transicionando para `AppPhase::Editor`
     fn handle_captured_rgba(&mut self, rgba: Vec<u8>, width: u32, height: u32) -> Task<AppMessage> {
-        // Capture overlay is finished; release single-instance capture lock so new captures can start.
+        // Também chamado pela seleção ao vivo, que não passa pelo coordenador.
         self.capture_lock = None;
         let plan = delivery_plan(self.origin, self.after, &self.config);
         // Sem editor, a cópia precisa ter sido enfileirada; senão o editor abre.
@@ -2702,7 +2874,7 @@ async fn save_recording_via_portal(
 /// Executa a captura inicial da tela ou janela usando o backend apropriado (`Wayland` portal, `X11` ou `Windows.Graphics.Capture`) em tarefa assíncrona.
 /// Input: `mode` (`CaptureMode`), `is_wayland` (`bool`) | Output: `Task<AppMessage>` emitindo `CaptureReady`
 #[cfg(target_os = "linux")]
-fn start_capture_task(mode: CaptureMode, is_wayland: bool) -> Task<AppMessage> {
+fn start_capture_task(mode: CaptureMode, is_wayland: bool, attempt: AttemptId) -> Task<AppMessage> {
     Task::perform(
         async move {
             if is_wayland {
@@ -2733,14 +2905,18 @@ fn start_capture_task(mode: CaptureMode, is_wayland: bool) -> Task<AppMessage> {
                 Ok((img, backend.supports_window_mode(), windows, None))
             }
         },
-        AppMessage::CaptureReady,
+        move |res| AppMessage::CaptureReady(attempt, res),
     )
 }
 
 /// Executa a captura inicial no Windows 11 via `WindowsCaptureBackend` e enumeração Win32/DWM de janelas.
 /// Input: `_mode` (`CaptureMode`), `_is_wayland` (`bool`) | Output: `Task<AppMessage>` emitindo `CaptureReady`.
 #[cfg(target_os = "windows")]
-fn start_capture_task(_mode: CaptureMode, _is_wayland: bool) -> Task<AppMessage> {
+fn start_capture_task(
+    _mode: CaptureMode,
+    _is_wayland: bool,
+    attempt: AttemptId,
+) -> Task<AppMessage> {
     Task::perform(
         async move {
             let backend = WindowsCaptureBackend::new();
@@ -2748,17 +2924,21 @@ fn start_capture_task(_mode: CaptureMode, _is_wayland: bool) -> Task<AppMessage>
             let windows = list_windows().unwrap_or_default();
             Ok((img, backend.supports_window_mode(), windows, None))
         },
-        AppMessage::CaptureReady,
+        move |res| AppMessage::CaptureReady(attempt, res),
     )
 }
 
 /// Fallback neutro de captura inicial fora do Linux e Windows.
 /// Input: `_mode` (`CaptureMode`), `_is_wayland` (`bool`) | Output: `Task<AppMessage>` com erro.
 #[cfg(all(not(target_os = "linux"), not(target_os = "windows")))]
-fn start_capture_task(_mode: CaptureMode, _is_wayland: bool) -> Task<AppMessage> {
+fn start_capture_task(
+    _mode: CaptureMode,
+    _is_wayland: bool,
+    attempt: AttemptId,
+) -> Task<AppMessage> {
     Task::perform(
         async move { Err("Capture backend unsupported on this platform".to_string()) },
-        AppMessage::CaptureReady,
+        move |res| AppMessage::CaptureReady(attempt, res),
     )
 }
 
@@ -2909,9 +3089,9 @@ impl LayerShellApp {
     }
 }
 
-/// Tenta adquirir trava exclusiva não bloqueante em `$XDG_RUNTIME_DIR/lx-snippingtool.lock` e encerra se outra captura estiver ativa.
-/// Input: nenhum | Output: `Option<File>` mantendo o file lock ativo enquanto o overlay rodar
-fn acquire_single_instance_lock() -> Option<File> {
+/// Tenta adquirir a trava exclusiva de captura em `$XDG_RUNTIME_DIR/lx-snippingtool.lock`.
+/// Input: nenhum | Output: `Some(File)` enquanto a trava for nossa, `None` se ocupada ou inacessível.
+fn try_capture_lock() -> Option<File> {
     let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
@@ -2929,14 +3109,18 @@ fn acquire_single_instance_lock() -> Option<File> {
             return None;
         }
     };
+    file.try_lock().ok().map(|()| file)
+}
 
-    match file.try_lock() {
-        Ok(()) => Some(file),
-        Err(_) => {
-            info!(path = %lock_path.display(), "another lx-snippingtool capture overlay is active; exiting");
-            std::process::exit(0);
-        }
+/// Adquire a trava na inicialização e encerra o processo se outra captura estiver ativa.
+/// Input: nenhum | Output: `Some(File)` mantendo a trava.
+fn acquire_single_instance_lock() -> Option<File> {
+    let lock = try_capture_lock();
+    if lock.is_none() {
+        info!("another lx-snippingtool capture overlay is active; exiting");
+        std::process::exit(0);
     }
+    lock
 }
 
 /// Determina se deve usar o runner `iced_layershell` (Wayland fora do GNOME).
@@ -3171,11 +3355,6 @@ fn main() {
         }
     } else if cli.history {
         AppPhase::History(HistoryState::new(store.clone()))
-    } else if delay_secs > 0 {
-        AppPhase::DelayPill {
-            remaining_secs: delay_secs,
-            using_native: false,
-        }
     } else {
         AppPhase::Capturing
     };
@@ -3204,6 +3383,7 @@ fn main() {
             );
             core.origin = origin;
             core.after = after;
+            core.uses_layershell = true;
             let res = iced_layershell::build_pattern::daemon(
                 LayerShellApp::namespace,
                 LayerShellApp::update,
@@ -3295,6 +3475,65 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Monta um `AppCore` com trava própria, sem abrir janelas.
+    /// Input: modo de captura | Output: núcleo em `Capturing`.
+    fn frozen_core(mode: CaptureMode) -> AppCore {
+        let dir = std::env::temp_dir().join("lx-snippingtool-frozen-test");
+        let lock = File::create(dir.with_extension("lock")).unwrap();
+        AppCore::new(
+            AppPhase::Capturing,
+            mode,
+            0,
+            AppConfig::default(),
+            SnipStore::new(dir, 1),
+            #[cfg(not(target_os = "linux"))]
+            Arc::new(Mutex::new(None)),
+            false,
+            false,
+            Some(lock),
+        )
+    }
+
+    /// Simula a resposta da fonte com um quadro 2x2.
+    /// Input: tentativa | Output: `AppMessage::CaptureReady`.
+    fn frame_message(attempt: AttemptId) -> AppMessage {
+        let image = CapturedImage {
+            rgba: vec![0u8; 16],
+            width: 2,
+            height: 2,
+            outputs: vec![],
+        };
+        AppMessage::CaptureReady(attempt, Ok((image, false, Vec::new(), None)))
+    }
+
+    #[test]
+    fn frozen_capture_shows_the_overlay_only_for_the_current_attempt() {
+        let mut core = frozen_core(CaptureMode::Rect);
+        core.uses_layershell = true;
+        let _ = core.begin_capture(0);
+        let attempt = core.coordinator.attempt().unwrap();
+
+        let _ = core.update_core(frame_message(AttemptId(attempt.0 + 1)), true);
+        assert!(matches!(core.phase, AppPhase::Capturing));
+        assert!(core.frame.is_none());
+
+        let _ = core.update_core(frame_message(attempt), true);
+        assert!(matches!(core.phase, AppPhase::Overlay(_)));
+        assert!(core.capture_lock.is_some());
+    }
+
+    #[test]
+    fn cancelling_releases_the_lock_and_ignores_the_late_frame() {
+        let mut core = frozen_core(CaptureMode::Rect);
+        let _ = core.begin_capture(0);
+        let attempt = core.coordinator.attempt().unwrap();
+        let _ = core.update_core(AppMessage::Cancel, true);
+        assert!(core.capture_lock.is_none());
+
+        let _ = core.update_core(frame_message(attempt), true);
+        assert!(!matches!(core.phase, AppPhase::Overlay(_)));
+    }
 
     #[test]
     fn editor_opens_from_png_bytes_without_a_file() {
