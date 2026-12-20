@@ -22,6 +22,8 @@ mod history_view;
 #[cfg(target_os = "linux")]
 mod holder;
 mod icons;
+#[cfg(target_os = "linux")]
+mod live_bar;
 mod native_ui;
 mod notification;
 mod overlay;
@@ -455,6 +457,14 @@ impl std::fmt::Debug for SharedWindowSession {
     }
 }
 
+/// Continuação de uma seleção ao vivo que precisa da interface: contagem ou janela do sistema.
+/// Armazena: atraso, modo e área já escolhida | Principais métodos: nenhum (tipo de dados).
+struct LiveBoot {
+    delay_secs: u8,
+    mode: CaptureMode,
+    selection: Option<Selection>,
+}
+
 /// Quadro congelado e o que o seletor precisa saber sobre a fonte.
 /// Armazena: imagem, suporte a janela e janelas enumeradas | Principais métodos: nenhum (tipo de dados).
 struct FrozenFrame {
@@ -464,7 +474,7 @@ struct FrozenFrame {
 }
 
 /// Núcleo de estado e lógica compartilhado entre os daemons `IcedApp` e `LayerShellApp`.
-/// Armazena: `phase`, `mode`, `delay_secs`, `config`, `store`, `windows`, `outputs`, `wayland_binding`, `coordinator`, `frame`, `selection_delay`, `pending_selection`, `window_session`, `counted`, `preselected`, `origin`, `after`, `pending_clipboard`, `is_wayland`, `uses_layershell`, `system_dark`, `capture_lock`, `prepared_recording`, `active_recording`, `recording_tray`, `recording_tray_rx`, `native_delay`, `native_bar`, `native_bar_rx`, `native_done`, `native_done_rx`, `native_editor`, `native_editor_rx`, `native_history`, `native_history_rx` | Principais métodos: `new`, `initial_iced_task`, `update_core`, `view_core`, `open_editor_window`, `open_history_window`, `open_error_window`, `current_dark_theme`
+/// Armazena: `phase`, `mode`, `delay_secs`, `config`, `store`, `windows`, `outputs`, `wayland_binding`, `coordinator`, `frame`, `selection_delay`, `pending_selection`, `window_session`, `counted`, `live_boot`, `preselected`, `origin`, `after`, `pending_clipboard`, `is_wayland`, `uses_layershell`, `system_dark`, `capture_lock`, `prepared_recording`, `active_recording`, `recording_tray`, `recording_tray_rx`, `native_delay`, `native_bar`, `native_bar_rx`, `native_done`, `native_done_rx`, `native_editor`, `native_editor_rx`, `native_history`, `native_history_rx` | Principais métodos: `new`, `initial_iced_task`, `update_core`, `view_core`, `open_editor_window`, `open_history_window`, `open_error_window`, `current_dark_theme`
 struct AppCore {
     phase: AppPhase,
     mode: CaptureMode,
@@ -487,6 +497,8 @@ struct AppCore {
     window_session: Option<SharedWindowSession>,
     /// Indica que houve contagem, para o diálogo sair da tela antes da leitura.
     counted: bool,
+    /// Continuação pendente de uma seleção ao vivo.
+    live_boot: Option<LiveBoot>,
     /// Recorte já selecionado ao vivo, entregue na inicialização.
     preselected: Option<CapturedImage>,
     /// Origem da captura, que define o destino padrão.
@@ -557,6 +569,7 @@ impl AppCore {
             #[cfg(target_os = "linux")]
             window_session: None,
             counted: false,
+            live_boot: None,
             preselected: None,
             origin: EntryPoint::Window,
             after: None,
@@ -606,6 +619,14 @@ impl AppCore {
 
         if let Some(image) = self.preselected.take() {
             return self.handle_captured_rgba(image.rgba, image.width, image.height);
+        }
+        if let Some(boot) = self.live_boot.take() {
+            self.mode = boot.mode;
+            self.selection_delay = boot.delay_secs;
+            let task = self.begin_capture(boot.delay_secs);
+            // Depois de `begin_capture`, que descarta seleções de tentativas anteriores.
+            self.pending_selection = boot.selection;
+            return task;
         }
         match &self.phase {
             AppPhase::Capturing => self.begin_capture(self.delay_secs),
@@ -3453,24 +3474,38 @@ fn main() {
         }
     };
     // A seleção ao vivo acontece antes da interface; o recorte segue o fluxo normal.
+    let mut preselected: Option<CapturedImage> = None;
+    let mut live_boot: Option<LiveBoot> = None;
     #[cfg(target_os = "linux")]
-    let mut preselected = if live {
+    if live {
         match capture_live::capture() {
-            Ok(Some(image)) => Some(image),
-            Ok(None) => return,
+            Ok(capture_live::LiveOutcome::Image(image)) => preselected = Some(image),
+            Ok(capture_live::LiveOutcome::Cancelled) => return,
+            Ok(capture_live::LiveOutcome::Handoff(handoff)) => {
+                live_boot = Some(match handoff {
+                    capture_live::Handoff::Delayed {
+                        delay_secs,
+                        selection,
+                    } => LiveBoot {
+                        delay_secs,
+                        mode,
+                        selection: Some(selection),
+                    },
+                    capture_live::Handoff::Window { delay_secs } => LiveBoot {
+                        delay_secs,
+                        mode: CaptureMode::Window,
+                        selection: None,
+                    },
+                });
+            }
             Err(err) => {
                 eprintln!("{err}");
                 std::process::exit(1);
             }
         }
-    } else {
-        None
-    };
+    }
     #[cfg(not(target_os = "linux"))]
-    let mut preselected: Option<CapturedImage> = {
-        let _ = live;
-        None
-    };
+    let _ = live;
 
     let origin = if cli.quick {
         EntryPoint::Quick
@@ -3503,8 +3538,10 @@ fn main() {
 
     #[cfg(target_os = "linux")]
     let ran_layershell = {
-        let use_layershell =
-            preselected.is_none() && is_capture_invocation && should_use_layershell(is_wayland);
+        let use_layershell = preselected.is_none()
+            && live_boot.is_none()
+            && is_capture_invocation
+            && should_use_layershell(is_wayland);
         if use_layershell {
             let mut core = AppCore::new(
                 initial_phase.clone(),
@@ -3566,6 +3603,7 @@ fn main() {
             lock_guard.take(),
         );
         core.preselected = preselected.take();
+        core.live_boot = live_boot.take();
         core.origin = origin;
         core.after = after;
         let res = iced::daemon(IcedApp::title, IcedApp::update, IcedApp::view)

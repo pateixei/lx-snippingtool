@@ -2740,6 +2740,7 @@ dependencies = [
  "libc",
  "lx-snip-core",
  "pipewire",
+ "resvg",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

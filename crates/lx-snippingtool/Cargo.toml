@@ -30,6 +30,7 @@ pipewire = { workspace = true }
 zbus = { workspace = true }
 wayland-client = { workspace = true }
 wayland-protocols = { workspace = true }
+resvg = { workspace = true }
 x11rb = { workspace = true }
 wl-clipboard-rs = { workspace = true }
 ksni = { workspace = true }

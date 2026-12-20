@@ -1,6 +1,6 @@
 //! Módulo: `capture_live`
-//! Objetivos: Seleção retangular experimental sobre o desktop ao vivo no GNOME Wayland (`--timing live`), em superfície Wayland nativa (`xdg-shell`, ARGB8888), aceitando apenas um quadro do `ScreenCast` comprovadamente sem o seletor; `--prototype-live` imprime a medição. A captura padrão continua congelada.
-//! Principais itens: `capture`, `run`, `App`, `Shared`, `Report`, `contamination`, `unchanged_fraction`, `blackened_fraction`, `locate_marker`, `surface_viewport`, `selection_pixels`, `draw_outline`, `draw_label`
+//! Objetivos: Seleção retangular experimental, com barra de ferramentas (`live_bar`), sobre o desktop ao vivo no GNOME Wayland (`--timing live`), em superfície Wayland nativa (`xdg-shell`, ARGB8888), aceitando apenas um quadro do `ScreenCast` comprovadamente sem o seletor; `--prototype-live` imprime a medição. A captura padrão continua congelada.
+//! Principais itens: `capture`, `run`, `App`, `Handoff`, `LiveOutcome`, `Shared`, `Report`, `contamination`, `unchanged_fraction`, `blackened_fraction`, `locate_marker`, `surface_viewport`, `selection_pixels`, `draw_outline`, `draw_label`
 //! Observação: usa janela maximizada porque o GNOME pinta preto atrás de janelas em tela cheia.
 //! Última alteração: 2026-12-19
 
@@ -13,6 +13,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use ashpd::desktop::screencast::{CursorMode, SourceType};
+use lx_snip_core::capture::Selection;
 use lx_snip_core::export::{encode_rgba, ExportFormat};
 use lx_snip_core::geometry::{PixelSize, ViewportTransform};
 use lx_snip_core::platform::CapturedImage;
@@ -33,6 +34,7 @@ use crate::capture_wayland::{
     extract_and_convert_spa_frame, open_screencast_session_with_options, screen_format_pod,
 };
 use crate::capture_x11::create_anonymous_shm_file;
+use crate::live_bar::{BarAction, LiveBar};
 
 /// Cor do seletor em BGRA pré-multiplicado, como o `wl_shm` `Argb8888` espera em little-endian.
 const MARKER_BGRA: [u8; 4] = [0, 255, 0, 255];
@@ -388,8 +390,37 @@ struct Buffers {
     height: u32,
 }
 
+/// Pedido que a seleção ao vivo entrega ao app em vez de um recorte imediato.
+/// Armazena: variantes `Delayed` e `Window` | Principais métodos: nenhum (tipo de dados).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Handoff {
+    /// Área escolhida, a capturar de novo depois da contagem.
+    Delayed {
+        /// Segundos da contagem.
+        delay_secs: u8,
+        /// Área em pixels da fonte.
+        selection: Selection,
+    },
+    /// Escolha de janela pelo sistema, com o atraso marcado.
+    Window {
+        /// Segundos da contagem.
+        delay_secs: u8,
+    },
+}
+
+/// Desfecho da seleção ao vivo usada pelo app.
+/// Armazena: variantes `Cancelled`, `Image` e `Handoff` | Principais métodos: nenhum (tipo de dados).
+pub enum LiveOutcome {
+    /// O usuário desistiu.
+    Cancelled,
+    /// Recorte já comprovado sem o seletor.
+    Image(CapturedImage),
+    /// Continuação a cargo do app.
+    Handoff(Handoff),
+}
+
 /// Estado do seletor nativo.
-/// Armazena: objetos Wayland, tamanho, gesto e sinais de saída | Principais métodos: `draw`.
+/// Armazena: objetos Wayland, tamanho, gesto, barra e sinais de saída | Principais métodos: `draw`.
 struct App {
     /// Superfície do seletor.
     surface: wl_surface::WlSurface,
@@ -403,6 +434,12 @@ struct App {
     start: Option<Point>,
     /// Posição atual do ponteiro.
     pointer: Point,
+    /// Barra de ferramentas, ausente no protótipo de medição.
+    bar: Option<LiveBar>,
+    /// Botão pressionado, acionado se o ponteiro for solto sobre ele.
+    pressed: Option<BarAction>,
+    /// Ação da barra que encerra a seleção.
+    action: Option<BarAction>,
     /// Pixels da fonte por unidade lógica, medido pelo marcador no stream.
     scale: Option<f32>,
     /// Pede novo desenho.
@@ -416,6 +453,25 @@ struct App {
 }
 
 impl App {
+    /// Aciona o botão da barra se o ponteiro foi solto sobre o mesmo em que foi pressionado.
+    /// Input: `&mut self` | Output: atualiza barra, `action`, `cancelled` e `dirty`.
+    fn release_on_bar(&mut self) {
+        let Some(pressed) = self.pressed.take() else {
+            return;
+        };
+        let Some(bar) = self.bar.as_mut() else {
+            return;
+        };
+        if bar.hit(self.size.0, self.pointer) != Some(Some(pressed)) {
+            return;
+        }
+        match bar.apply(pressed) {
+            Some(BarAction::Close) => self.cancelled = true,
+            action => self.action = action,
+        }
+        self.dirty = true;
+    }
+
     /// Desenha a borda e a seleção, ou um quadro totalmente transparente, e faz o commit.
     /// Input: `qh` e `clear` (só transparência) | Output: `true` se houve commit.
     fn draw(&mut self, qh: &QueueHandle<Self>, clear: bool) -> Result<bool, String> {
@@ -489,6 +545,9 @@ impl App {
                     let dimensions = selection_pixels(start, end, scale);
                     draw_label(&mut pixels, self.size, (x.1, y.1), dimensions);
                 }
+            } else if let Some(bar) = &self.bar {
+                // Some ao começar o arrasto, para não encobrir a área desejada.
+                bar.draw(&mut pixels, self.size)?;
             }
         }
         buffers
@@ -658,8 +717,18 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
                 if button == 0x111 {
                     state.cancelled = true;
                 } else if button == 0x110 && action == wl_pointer::ButtonState::Pressed {
-                    state.start = Some(state.pointer);
-                    state.dirty = true;
+                    let hit = state
+                        .bar
+                        .as_ref()
+                        .filter(|_| state.start.is_none())
+                        .and_then(|bar| bar.hit(state.size.0, state.pointer));
+                    match hit {
+                        Some(button) => state.pressed = button,
+                        None => {
+                            state.start = Some(state.pointer);
+                            state.dirty = true;
+                        }
+                    }
                 } else if button == 0x110 {
                     if let Some(start) = state.start {
                         let end = state.pointer;
@@ -667,7 +736,12 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
                             .normalized();
                         if rect.width >= 2.0 && rect.height >= 2.0 {
                             state.selection = Some(rect);
+                        } else {
+                            state.start = None;
+                            state.dirty = true;
                         }
+                    } else {
+                        state.release_on_bar();
                     }
                 }
             }
@@ -809,12 +883,14 @@ fn stream_frames(fd: OwnedFd, node_id: u32, shared: Arc<Mutex<Shared>>) -> Resul
 }
 
 /// Resultado de um ciclo do protótipo.
-/// Armazena: `text`, `image` e `cancelled` | Principais métodos: nenhum (tipo de dados).
+/// Armazena: `text`, `image`, `handoff` e `cancelled` | Principais métodos: nenhum (tipo de dados).
 struct Report {
     /// Relatório legível, sem conteúdo da tela.
     text: String,
     /// Recorte do primeiro quadro limpo.
     image: Option<CapturedImage>,
+    /// Continuação a cargo do app.
+    handoff: Option<Handoff>,
     /// Indica que o usuário desistiu da seleção.
     cancelled: bool,
 }
@@ -839,11 +915,12 @@ fn wait_baseline(shared: &Mutex<Shared>, settle: Duration) -> Result<Arc<Frame>,
 }
 
 /// Mostra o seletor, mede a retirada e monta o relatório.
-/// Input: `shared` com o stream ativo, acomodação e se basta o primeiro quadro limpo | Output: `Report` ou erro.
+/// Input: `shared` com o stream ativo, acomodação e se é o uso do app (com barra, basta o primeiro
+/// quadro limpo) | Output: `Report` ou erro.
 fn select_and_measure(
     shared: &Mutex<Shared>,
     settle: Duration,
-    stop_when_clean: bool,
+    app_use: bool,
 ) -> Result<Report, String> {
     let baseline = wait_baseline(shared, settle)?;
     let conn = Connection::connect_to_env().map_err(|e| e.to_string())?;
@@ -872,13 +949,16 @@ fn select_and_measure(
         buffers: None,
         start: None,
         pointer: Point::new(0.0, 0.0),
+        bar: app_use.then(LiveBar::new),
+        pressed: None,
+        action: None,
         scale: None,
         dirty: false,
         selection: None,
         cancelled: false,
         presented: None,
     };
-    while app.selection.is_none() && !app.cancelled {
+    while app.selection.is_none() && app.action.is_none() && !app.cancelled {
         queue
             .blocking_dispatch(&mut app)
             .map_err(|e| e.to_string())?;
@@ -892,13 +972,33 @@ fn select_and_measure(
             app.dirty = false;
         }
     }
-    let Some(rect) = app.selection.filter(|_| !app.cancelled) else {
-        return Ok(Report {
-            text: "cancelado pelo usuário; nada foi salvo\n".to_string(),
-            image: None,
-            cancelled: true,
-        });
+    let delay_secs = app.bar.as_ref().map_or(0, |bar| bar.delay_secs);
+    let full = app.action == Some(BarAction::Full);
+    // Sem área para medir: desistência, janela do sistema ou tela inteira depois da contagem.
+    let early = if app.cancelled {
+        Some(None)
+    } else if app.action == Some(BarAction::Window) {
+        Some(Some(Handoff::Window { delay_secs }))
+    } else if full && delay_secs > 0 {
+        Some(Some(Handoff::Delayed {
+            delay_secs,
+            selection: Selection::Full,
+        }))
+    } else {
+        None
     };
+    if let Some(handoff) = early {
+        toplevel.destroy();
+        shell.destroy();
+        surface.destroy();
+        queue.roundtrip(&mut app).map_err(|e| e.to_string())?;
+        return Ok(Report {
+            text: "seleção encerrada sem medição; nada foi salvo\n".to_string(),
+            image: None,
+            handoff,
+            cancelled: app.cancelled,
+        });
+    }
 
     let during = lock(shared).latest.clone().ok_or("sem quadro durante")?;
     let (width, height) = app.size;
@@ -912,6 +1012,7 @@ fn select_and_measure(
                    nada foi salvo\n"
                 .to_string(),
             image: None,
+            handoff: None,
             cancelled: false,
         });
     };
@@ -926,7 +1027,31 @@ fn select_and_measure(
     let visible_marker = contamination(&baseline, &during, &border);
     let see_through = unchanged_fraction(&baseline, &during, &inner);
     let blackened = blackened_fraction(&baseline, &during, &inner);
-    let region = transform.map_rect(rect).map_err(|e| e.to_string())?;
+    let region = match app.selection {
+        Some(rect) if !full => transform.map_rect(rect).map_err(|e| e.to_string())?,
+        _ => transform.full_region(),
+    };
+    if delay_secs > 0 {
+        toplevel.destroy();
+        shell.destroy();
+        surface.destroy();
+        queue.roundtrip(&mut app).map_err(|e| e.to_string())?;
+        let area = Rect::new(
+            region.x as f32,
+            region.y as f32,
+            region.width as f32,
+            region.height as f32,
+        );
+        return Ok(Report {
+            text: "área escolhida; a captura acontece depois da contagem\n".to_string(),
+            image: None,
+            handoff: Some(Handoff::Delayed {
+                delay_secs,
+                selection: Selection::Rect(area),
+            }),
+            cancelled: false,
+        });
+    }
 
     {
         let mut state = lock(shared);
@@ -960,7 +1085,7 @@ fn select_and_measure(
     queue.roundtrip(&mut app).map_err(|e| e.to_string())?;
     lock(shared).removed = true;
     let removed_at = Instant::now();
-    while removed_at.elapsed() < OBSERVE && !(stop_when_clean && lock(shared).clean.is_some()) {
+    while removed_at.elapsed() < OBSERVE && !(app_use && lock(shared).clean.is_some()) {
         thread::sleep(Duration::from_millis(10));
     }
 
@@ -1040,6 +1165,7 @@ fn select_and_measure(
     Ok(Report {
         text,
         image,
+        handoff: None,
         cancelled: false,
     })
 }
@@ -1078,13 +1204,16 @@ fn session_cycle(quick: bool) -> Result<Report, String> {
 }
 
 /// Seleciona uma região sobre o desktop ao vivo para o fluxo normal do app.
-/// Input: nenhum | Output: recorte, `None` se cancelado, ou erro sem quadro limpo comprovado.
-pub fn capture() -> Result<Option<CapturedImage>, String> {
+/// Input: nenhum | Output: `LiveOutcome`, ou erro sem quadro limpo comprovado.
+pub fn capture() -> Result<LiveOutcome, String> {
     let report = session_cycle(true)?;
     if report.cancelled {
-        return Ok(None);
+        return Ok(LiveOutcome::Cancelled);
     }
-    report.image.map(Some).ok_or_else(|| {
+    if let Some(handoff) = report.handoff {
+        return Ok(LiveOutcome::Handoff(handoff));
+    }
+    report.image.map(LiveOutcome::Image).ok_or_else(|| {
         format!(
             "não foi possível comprovar um quadro sem o seletor; nada foi capturado.\n{}",
             report.text
