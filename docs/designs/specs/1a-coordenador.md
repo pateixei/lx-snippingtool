@@ -74,3 +74,9 @@ impl CaptureCoordinator {
 - `Failed` da tentativa atual → `Idle`, `[Release, ReportFailure]`; em `Delivering`,
   só `[ReportFailure]`.
 - Evento de outra tentativa, ou que não vale na fase atual, não muda nada e devolve `[]`.
+
+## Ligado ao app: teste no GNOME Wayland (2026-12-19)
+
+Commit `758a094`. O usuário testou a captura congelada com a cópia instalada (atraso no seletor,
+recorte no editor, Nova captura e `Esc` na contagem) e tudo funcionou. A barra do seletor foi
+considerada confusa: alguns botões disparam a captura na hora e outros só escolhem o modo.
