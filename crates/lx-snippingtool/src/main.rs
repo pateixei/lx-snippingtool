@@ -68,7 +68,7 @@ use lx_snip_core::config::{load_or_default, AppConfig, CaptureMode, TimingPrefer
 use lx_snip_core::delivery::{resolve, AfterCapture, DeliveryPlan, DeliveryRequest, EntryPoint};
 use lx_snip_core::export::{encode_rgba, render_and_export, ExportFormat};
 use lx_snip_core::flow::{CaptureCoordinator, CaptureEffect, CaptureEvent, CaptureRequest};
-use lx_snip_core::home::{recent_items, MAX_RECENTS};
+use lx_snip_core::home::{recent_items_in, MAX_RECENTS};
 use lx_snip_core::import::{decode_image, ImportError, MAX_IMPORT_BYTES};
 use lx_snip_core::launch::{plan_launch, settings_command_args, LaunchIntent};
 use lx_snip_core::platform::{CaptureBackend, CapturedImage, OutputGeometry, WindowBounds};
@@ -3712,22 +3712,19 @@ fn main() {
             }
         }
         LaunchIntent::History => AppPhase::History(HistoryState::new(store.clone())),
-        LaunchIntent::Home => {
+        LaunchIntent::Home | LaunchIntent::Settings => {
+            let mut screen = HomeScreen::new(&config, launch_plan.private_override, Vec::new());
             let entries = store.list().unwrap_or_default();
-            let recents = recent_items(&entries, std::time::SystemTime::now(), MAX_RECENTS);
-            AppPhase::Home(Box::new(HomeScreen::new(
-                &config,
-                launch_plan.private_override,
-                recents,
-            )))
-        }
-        LaunchIntent::Settings => {
-            let entries = store.list().unwrap_or_default();
-            let recents = recent_items(&entries, std::time::SystemTime::now(), MAX_RECENTS);
-            AppPhase::Home(Box::new(
-                HomeScreen::new(&config, launch_plan.private_override, recents)
-                    .with_settings_open(&home_stamp()),
-            ))
+            screen.home.set_recents(recent_items_in(
+                screen.language(),
+                &entries,
+                std::time::SystemTime::now(),
+                MAX_RECENTS,
+            ));
+            if launch_plan.intent == LaunchIntent::Settings {
+                screen = screen.with_settings_open(&home_stamp());
+            }
+            AppPhase::Home(Box::new(screen))
         }
         LaunchIntent::Capture { .. } => AppPhase::Capturing,
     };

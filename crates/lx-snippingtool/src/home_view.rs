@@ -1,8 +1,8 @@
 //! Módulo: `home_view`
 //! Objetivos: Montar a tela inicial do `lx-snippingtool` e o painel de Ajustes na mesma janela Iced,
 //! transformando cliques em mensagens, traduzindo as intenções do núcleo (`HomeState`) em efeitos de
-//! E/S para o `AppCore` e exibindo o rascunho de preferências com prévia do nome de arquivo, sem
-//! repetir no binário a lógica que já vive em `lx_snip_core::home` e `lx_snip_core::prefs_form`.
+//! E/S para o `AppCore`, exibindo o rascunho de preferências com prévia do nome de arquivo e usando
+//! textos pelo catálogo `lx_snip_core::i18n`, com seletor de idioma e dicas.
 //! Principais itens: `HomeScreen` (incluindo `HomeScreen::with_settings_open`), `HomeViewMessage`,
 //! `HomeEffect` e a opção privada `Choice`.
 //! Última alteração: 2026-12-21
@@ -10,8 +10,8 @@
 use std::path::PathBuf;
 
 use iced::widget::{
-    button, container, pick_list, row, scrollable, slider, text, text_input, toggler, Button,
-    Column, Row,
+    button, container, pick_list, row, scrollable, slider, text, text_input, toggler, tooltip,
+    Button, Column, Row,
 };
 use iced::{Alignment, Element, Length};
 use lx_snip_core::config::{
@@ -19,25 +19,21 @@ use lx_snip_core::config::{
     VALID_DELAY_SECS,
 };
 use lx_snip_core::delivery::AfterCapture;
-use lx_snip_core::home::{
-    mode_label, HomeIntent, HomeMessage, HomeState, RecentItem, HOME_MODES, MAX_RECENTS,
+use lx_snip_core::home::{HomeIntent, HomeMessage, HomeState, RecentItem, HOME_MODES, MAX_RECENTS};
+use lx_snip_core::i18n::{
+    after_text, delay_text, file_name_error_text, language_text, mode_text, system_language,
+    text as tr, text_with, theme_text, timing_text, Language, LanguagePreference, Msg,
+    LANGUAGE_CHOICES,
 };
 use lx_snip_core::import::ImportedImage;
 use lx_snip_core::launch::capture_command_args;
 use lx_snip_core::prefs_form::{
-    after_label, delay_label, describe_file_name_error, format_label, theme_label, timing_label,
-    SettingsDraft, SettingsEdit, AFTER_CHOICES, FORMAT_CHOICES, THEME_CHOICES, TIMING_CHOICES,
+    format_label, SettingsDraft, SettingsEdit, AFTER_CHOICES, FORMAT_CHOICES, THEME_CHOICES,
+    TIMING_CHOICES,
 };
 use lx_snip_core::settings::Stamp;
 
 use crate::image_sources;
-
-/// Rótulo exibido quando nenhuma pasta de salvamento foi escolhida.
-const DEFAULT_SAVE_DIR_LABEL: &str = "Padrão (Imagens/Screenshots)";
-
-/// Texto que explica o efeito do modo privado no painel de Ajustes.
-const PRIVATE_HINT: &str =
-    "Não grava capturas no histórico e oculta recentes. Salvar e copiar continuam disponíveis.";
 
 /// Mensagens da tela inicial e do painel de Ajustes tratadas por `HomeScreen::update`.
 /// Armazena: variantes `Home`, `Edit`, `PickSaveDir`, `SaveDirPicked`, `SaveSettings`,
@@ -93,8 +89,8 @@ pub enum HomeEffect {
 }
 
 /// Tela inicial com o painel de Ajustes opcional, na mesma janela.
-/// Armazena: `home`, `settings` (algum = painel aberto), `status`, `settings_status`, `preview` e
-/// `config` | Principais métodos: `new`, `with_settings_open`, `update` e `view`.
+/// Armazena: `home`, `settings` (algum = painel aberto), `status`, `settings_status`, `preview`,
+/// `config` e `lang` | Principais métodos: `new`, `with_settings_open`, `language`, `update` e `view`.
 #[derive(Debug, Clone)]
 pub struct HomeScreen {
     /// Estado puro da tela inicial (modo, atraso, privacidade e recentes).
@@ -109,6 +105,8 @@ pub struct HomeScreen {
     pub preview: Result<String, String>,
     /// Última configuração gravada ou carregada.
     config: AppConfig,
+    /// Idioma efetivo dos textos da janela.
+    lang: Language,
 }
 
 impl HomeScreen {
@@ -130,6 +128,7 @@ impl HomeScreen {
             settings_status: None,
             preview: Ok(String::new()),
             config: config.clone(),
+            lang: config.language.resolve(system_language()),
         }
     }
 
@@ -139,6 +138,12 @@ impl HomeScreen {
     pub fn with_settings_open(mut self, stamp: &Stamp) -> Self {
         let _ = self.update_home(HomeMessage::OpenSettings, stamp);
         self
+    }
+
+    /// Devolve o idioma efetivo dos textos da janela.
+    /// Input: `&self` | Output: `Language` resolvida de `AppConfig::language` e do sistema.
+    pub fn language(&self) -> Language {
+        self.lang
     }
 
     /// Processa uma mensagem da interface e devolve o efeito de E/S pedido, se houver.
@@ -248,7 +253,7 @@ impl HomeScreen {
         match draft.validate(stamp) {
             Ok(config) => Some(HomeEffect::SaveConfig(config)),
             Err(err) => {
-                self.settings_status = Some(describe_file_name_error(&err));
+                self.settings_status = Some(file_name_error_text(self.lang, &err));
                 None
             }
         }
@@ -261,7 +266,7 @@ impl HomeScreen {
             draft.restore_defaults();
         }
         self.refresh_preview(stamp);
-        self.settings_status = Some("Padrões restaurados. Clique em Salvar para gravar.".into());
+        self.settings_status = Some(tr(self.lang, Msg::DefaultsRestored).into());
         None
     }
 
@@ -275,11 +280,12 @@ impl HomeScreen {
                     draft.mark_saved(config.clone());
                 }
                 self.home.config_changed(&config);
-                self.settings_status = Some("Ajustes salvos.".into());
+                self.lang = config.language.resolve(system_language());
+                self.settings_status = Some(tr(self.lang, Msg::SettingsSaved).into());
                 Some(HomeEffect::ConfigChanged(config))
             }
             Err(err) => {
-                self.settings_status = Some(format!("Não foi possível salvar: {err}"));
+                self.settings_status = Some(text_with(self.lang, Msg::SaveFailed, &err));
                 None
             }
         }
@@ -291,7 +297,7 @@ impl HomeScreen {
         self.preview = match &self.settings {
             Some(draft) => draft
                 .file_name_preview(stamp)
-                .map_err(|e| describe_file_name_error(&e)),
+                .map_err(|e| file_name_error_text(self.lang, &e)),
             None => Ok(String::new()),
         };
     }
@@ -304,6 +310,9 @@ impl HomeScreen {
             .padding(16)
             .push(self.action_row())
             .push(self.import_row());
+        if drop_supported() {
+            panel = panel.push(text(tr(self.lang, Msg::DropHint)).size(12));
+        }
         panel = panel.push(self.recent_list());
         if let Some(status) = &self.status {
             panel = panel.push(text(status.as_str()).size(13));
@@ -314,19 +323,29 @@ impl HomeScreen {
     /// Monta a linha com o botão de captura, a lista de modos, a de atraso e o botão de gravar.
     /// Input: `&self` | Output: linha Iced com as ações de captura.
     fn action_row(&self) -> Row<'_, HomeViewMessage> {
-        let modes: Vec<Choice<CaptureMode>> = choices(HOME_MODES, mode_label);
-        let delays: Vec<Choice<u8>> = choices(VALID_DELAY_SECS, delay_label);
-        let mode = Choice::new(self.home.mode(), mode_label(self.home.mode()));
-        let delay = Choice::new(self.home.delay_secs(), delay_label(self.home.delay_secs()));
+        let lang = self.lang;
+        let modes: Vec<Choice<CaptureMode>> = choices(HOME_MODES, |mode| mode_text(lang, mode));
+        let delays: Vec<Choice<u8>> = choices(VALID_DELAY_SECS, |secs| delay_text(lang, secs));
+        let mode = Choice::new(self.home.mode(), mode_text(lang, self.home.mode()));
+        let delay = Choice::new(
+            self.home.delay_secs(),
+            delay_text(lang, self.home.delay_secs()),
+        );
         row![
-            action_button("Novo", HomeMessage::New),
+            with_tip(
+                action_button(tr(lang, Msg::New), HomeMessage::New),
+                tr(lang, Msg::TipNew),
+            ),
             pick_list(modes, Some(mode), |choice| {
                 HomeViewMessage::Home(HomeMessage::SelectMode(choice.value))
             }),
             pick_list(delays, Some(delay), |choice| {
                 HomeViewMessage::Home(HomeMessage::SelectDelay(choice.value))
             }),
-            action_button("Gravar", HomeMessage::Record),
+            with_tip(
+                action_button(tr(lang, Msg::Record), HomeMessage::Record),
+                tr(lang, Msg::TipRecord),
+            ),
         ]
         .spacing(12)
         .align_y(Alignment::Center)
@@ -336,21 +355,34 @@ impl HomeScreen {
     /// não oferece.
     /// Input: `&self` | Output: linha Iced com os atalhos de importação e navegação.
     fn import_row(&self) -> Row<'_, HomeViewMessage> {
+        let lang = self.lang;
         let line = row![
-            import_button(
-                "Abrir arquivo",
-                HomeMessage::OpenFile,
-                image_sources::open_file_supported(),
+            with_tip(
+                import_button(
+                    tr(lang, Msg::OpenFile),
+                    HomeMessage::OpenFile,
+                    image_sources::open_file_supported(),
+                ),
+                tr(lang, Msg::TipOpenFile),
             ),
             unavailable_note(image_sources::open_file_supported()),
-            import_button(
-                "Colar",
-                HomeMessage::Paste,
-                image_sources::paste_supported()
+            with_tip(
+                import_button(
+                    tr(lang, Msg::Paste),
+                    HomeMessage::Paste,
+                    image_sources::paste_supported(),
+                ),
+                tr(lang, Msg::TipPaste),
             ),
             unavailable_note(image_sources::paste_supported()),
-            action_button("Histórico", HomeMessage::OpenHistory),
-            action_button("Ajustes", HomeMessage::OpenSettings),
+            with_tip(
+                action_button(tr(lang, Msg::History), HomeMessage::OpenHistory),
+                tr(lang, Msg::TipHistory),
+            ),
+            with_tip(
+                action_button(tr(lang, Msg::Settings), HomeMessage::OpenSettings),
+                tr(lang, Msg::TipSettings),
+            ),
         ]
         .spacing(12)
         .align_y(Alignment::Center);
@@ -360,13 +392,16 @@ impl HomeScreen {
     /// Monta a lista de capturas recentes, respeitando o modo privado.
     /// Input: `&self` | Output: coluna Iced com o título e os botões das recentes.
     fn recent_list(&self) -> Column<'_, HomeViewMessage> {
-        let mut list = Column::new().spacing(6).push(text("Recentes").size(16));
+        let lang = self.lang;
+        let mut list = Column::new()
+            .spacing(6)
+            .push(text(tr(lang, Msg::Recents)).size(16));
         if self.home.is_private() {
-            return list.push(text("Modo privado: recentes ocultos.").size(13));
+            return list.push(text(tr(lang, Msg::RecentsHiddenPrivate)).size(13));
         }
         let recents = self.home.recents();
         if recents.is_empty() {
-            return list.push(text("Nenhuma captura recente.").size(13));
+            return list.push(text(tr(lang, Msg::NoRecents)).size(13));
         }
         for item in recents.iter().take(MAX_RECENTS) {
             let label = format!("{} — {}", file_name_of(item), item.label);
@@ -380,26 +415,40 @@ impl HomeScreen {
     /// Monta o painel de Ajustes rolável, com todos os campos do rascunho e o rodapé de ações.
     /// Input: `draft` com o rascunho aberto | Output: coluna Iced com o painel rolável dentro.
     fn settings_panel(&self, draft: &SettingsDraft) -> Column<'_, HomeViewMessage> {
+        let lang = self.lang;
         let current = draft.current();
         let panel = Column::new()
             .spacing(12)
             .padding(16)
             .push(setting_row(
-                "Momento da captura",
+                tr(lang, Msg::CaptureTiming),
                 self.timing_picker(current),
             ))
             .push(self.overlay_row(current))
-            .push(setting_row("Depois da captura", self.after_picker(current)))
             .push(setting_row(
-                "Pasta de salvamento",
+                tr(lang, Msg::AfterCapture),
+                self.after_picker(current),
+            ))
+            .push(setting_row(
+                tr(lang, Msg::SaveFolder),
                 self.save_dir_row(current),
             ))
-            .push(setting_row("Nome do arquivo", self.file_name_row(current)))
+            .push(setting_row(
+                tr(lang, Msg::FileName),
+                self.file_name_row(current),
+            ))
             .push(self.format_row(current))
-            .push(setting_row("Tema", self.theme_picker(current)))
+            .push(setting_row(
+                tr(lang, Msg::Theme),
+                self.theme_picker(current),
+            ))
+            .push(setting_row(
+                tr(lang, Msg::Language),
+                self.language_picker(current),
+            ))
             .push(self.private_row(current))
             .push(setting_row(
-                "Notificações",
+                tr(lang, Msg::Notifications),
                 toggler(current.notify)
                     .on_toggle(|on| HomeViewMessage::Edit(SettingsEdit::Notify(on))),
             ))
@@ -410,8 +459,10 @@ impl HomeScreen {
     /// Monta a lista suspensa de temporizações da captura.
     /// Input: `current` com as preferências exibidas | Output: `Element` com o `pick_list`.
     fn timing_picker(&self, current: &AppConfig) -> Element<'_, HomeViewMessage> {
-        let options: Vec<Choice<TimingPreference>> = choices(TIMING_CHOICES, timing_label);
-        let selected = Choice::new(current.timing, timing_label(current.timing));
+        let lang = self.lang;
+        let options: Vec<Choice<TimingPreference>> =
+            choices(TIMING_CHOICES, |value| timing_text(lang, value));
+        let selected = Choice::new(current.timing, timing_text(lang, current.timing));
         pick_list(options, Some(selected), |choice| {
             HomeViewMessage::Edit(SettingsEdit::Timing(choice.value))
         })
@@ -421,8 +472,13 @@ impl HomeScreen {
     /// Monta a lista suspensa de destinos após a captura.
     /// Input: `current` com as preferências exibidas | Output: `Element` com o `pick_list`.
     fn after_picker(&self, current: &AppConfig) -> Element<'_, HomeViewMessage> {
-        let options: Vec<Choice<Option<AfterCapture>>> = choices(AFTER_CHOICES, after_label);
-        let selected = Choice::new(current.after_capture, after_label(current.after_capture));
+        let lang = self.lang;
+        let options: Vec<Choice<Option<AfterCapture>>> =
+            choices(AFTER_CHOICES, |value| after_text(lang, value));
+        let selected = Choice::new(
+            current.after_capture,
+            after_text(lang, current.after_capture),
+        );
         pick_list(options, Some(selected), |choice| {
             HomeViewMessage::Edit(SettingsEdit::AfterCapture(choice.value))
         })
@@ -432,10 +488,25 @@ impl HomeScreen {
     /// Monta a lista suspensa de preferências de tema.
     /// Input: `current` com as preferências exibidas | Output: `Element` com o `pick_list`.
     fn theme_picker(&self, current: &AppConfig) -> Element<'_, HomeViewMessage> {
-        let options: Vec<Choice<ThemePreference>> = choices(THEME_CHOICES, theme_label);
-        let selected = Choice::new(current.theme, theme_label(current.theme));
+        let lang = self.lang;
+        let options: Vec<Choice<ThemePreference>> =
+            choices(THEME_CHOICES, |value| theme_text(lang, value));
+        let selected = Choice::new(current.theme, theme_text(lang, current.theme));
         pick_list(options, Some(selected), |choice| {
             HomeViewMessage::Edit(SettingsEdit::Theme(choice.value))
+        })
+        .into()
+    }
+
+    /// Monta a lista suspensa de preferências de idioma.
+    /// Input: `current` com as preferências exibidas | Output: `Element` com o `pick_list`.
+    fn language_picker(&self, current: &AppConfig) -> Element<'_, HomeViewMessage> {
+        let lang = self.lang;
+        let options: Vec<Choice<LanguagePreference>> =
+            choices(LANGUAGE_CHOICES, |pref| language_text(lang, pref));
+        let selected = Choice::new(current.language, language_text(lang, current.language));
+        pick_list(options, Some(selected), |choice| {
+            HomeViewMessage::Edit(SettingsEdit::Language(choice.value))
         })
         .into()
     }
@@ -443,8 +514,9 @@ impl HomeScreen {
     /// Monta a linha do escurecimento do seletor com o controle deslizante e o valor em porcentagem.
     /// Input: `current` com as preferências exibidas | Output: linha Iced do escurecimento.
     fn overlay_row(&self, current: &AppConfig) -> Row<'_, HomeViewMessage> {
+        let lang = self.lang;
         row![
-            text("Escurecimento do seletor").size(14),
+            text(tr(lang, Msg::OverlayOpacity)).size(14),
             slider(0..=MAX_OVERLAY_OPACITY, current.overlay_opacity, |value| {
                 HomeViewMessage::Edit(SettingsEdit::OverlayOpacity(value))
             })
@@ -458,6 +530,7 @@ impl HomeScreen {
     /// Monta a linha do formato de imagem, com a qualidade JPEG quando o formato é JPEG.
     /// Input: `current` com as preferências exibidas | Output: linha Iced do formato.
     fn format_row(&self, current: &AppConfig) -> Row<'_, HomeViewMessage> {
+        let lang = self.lang;
         let options: Vec<Choice<ImageFormat>> = choices(FORMAT_CHOICES, format_label);
         let selected = Choice::new(current.image_format, format_label(current.image_format));
         let formats = pick_list(options, Some(selected), |choice| {
@@ -465,17 +538,22 @@ impl HomeScreen {
         });
         match current.image_format {
             ImageFormat::Jpeg => row![
-                text("Formato").size(14),
+                text(tr(lang, Msg::Format)).size(14),
                 formats,
                 slider(1..=100, current.jpeg_quality, |value| {
                     HomeViewMessage::Edit(SettingsEdit::JpegQuality(value))
                 })
                 .width(Length::Fill),
-                text(format!("Qualidade {}", current.jpeg_quality)).size(13),
+                text(text_with(
+                    lang,
+                    Msg::Quality,
+                    &current.jpeg_quality.to_string()
+                ))
+                .size(13),
             ]
             .spacing(12)
             .align_y(Alignment::Center),
-            ImageFormat::Png => row![text("Formato").size(14), formats]
+            ImageFormat::Png => row![text(tr(lang, Msg::Format)).size(14), formats]
                 .spacing(12)
                 .align_y(Alignment::Center),
         }
@@ -484,11 +562,12 @@ impl HomeScreen {
     /// Monta a linha do modo privado, com a interruptor e a explicação do efeito.
     /// Input: `current` com as preferências exibidas | Output: linha Iced do modo privado.
     fn private_row(&self, current: &AppConfig) -> Row<'_, HomeViewMessage> {
+        let lang = self.lang;
         row![
-            text("Modo privado").size(14),
+            text(tr(lang, Msg::PrivateMode)).size(14),
             toggler(current.private_mode)
                 .on_toggle(|on| { HomeViewMessage::Edit(SettingsEdit::PrivateMode(on)) }),
-            text(PRIVATE_HINT).size(11),
+            text(tr(lang, Msg::PrivateModeHint)).size(11),
         ]
         .spacing(12)
         .align_y(Alignment::Center)
@@ -497,19 +576,20 @@ impl HomeScreen {
     /// Monta a linha do diretório de salvamento, com a escolha pelo portal e a volta ao padrão.
     /// Input: `current` com as preferências exibidas | Output: linha Iced da pasta de salvamento.
     fn save_dir_row(&self, current: &AppConfig) -> Row<'_, HomeViewMessage> {
+        let lang = self.lang;
         let dir = match &current.save_dir {
             Some(path) => path.display().to_string(),
-            None => DEFAULT_SAVE_DIR_LABEL.to_string(),
+            None => tr(lang, Msg::DefaultSaveDir).to_string(),
         };
         row![
             text(dir).size(13),
             panel_button_maybe(
-                "Escolher…",
+                tr(lang, Msg::Choose),
                 HomeViewMessage::PickSaveDir,
                 image_sources::open_file_supported(),
             ),
             panel_button(
-                "Usar padrão",
+                tr(lang, Msg::UseDefault),
                 HomeViewMessage::Edit(SettingsEdit::SaveDir(None)),
             ),
         ]
@@ -520,12 +600,13 @@ impl HomeScreen {
     /// Monta a coluna do padrão do nome de arquivo com o campo e a prévia do nome resultante.
     /// Input: `current` com as preferências exibidas | Output: coluna Iced com campo e prévia.
     fn file_name_row(&self, current: &AppConfig) -> Column<'_, HomeViewMessage> {
+        let lang = self.lang;
         let input =
             text_input("Snip_{date}_{time}", &current.file_name_pattern).on_input(|value| {
                 HomeViewMessage::Edit(SettingsEdit::FileNamePattern(value.to_string()))
             });
         let preview = match &self.preview {
-            Ok(name) => text(format!("Exemplo: {name}")).size(12),
+            Ok(name) => text(text_with(lang, Msg::FileNameExample, name)).size(12),
             Err(message) => text(message.as_str()).size(12),
         };
         Column::new().spacing(6).push(input).push(preview)
@@ -534,10 +615,18 @@ impl HomeScreen {
     /// Monta o rodapé do painel: salvar, restaurar padrões, voltar e a mensagem do painel.
     /// Input: `draft` com o rascunho aberto | Output: coluna Iced do rodapé.
     fn settings_footer(&self, draft: &SettingsDraft) -> Column<'_, HomeViewMessage> {
+        let lang = self.lang;
         let footer = row![
-            panel_button_maybe("Salvar", HomeViewMessage::SaveSettings, draft.is_dirty()),
-            panel_button("Restaurar padrões", HomeViewMessage::RestoreDefaults),
-            panel_button("Voltar", HomeViewMessage::CloseSettings),
+            panel_button_maybe(
+                tr(lang, Msg::Save),
+                HomeViewMessage::SaveSettings,
+                draft.is_dirty(),
+            ),
+            panel_button(
+                tr(lang, Msg::RestoreDefaults),
+                HomeViewMessage::RestoreDefaults
+            ),
+            panel_button(tr(lang, Msg::Back), HomeViewMessage::CloseSettings),
         ]
         .spacing(12)
         .align_y(Alignment::Center);
@@ -549,7 +638,7 @@ impl HomeScreen {
     }
 }
 
-/// Opção exibida nas listas suspensas da interface, com o valor e o rótulo em português.
+/// Opção exibida nas listas suspensas da interface, com o valor e o rótulo no idioma ativo.
 /// Armazena: `value` e `label` | Principais métodos: `new` e `Display`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Choice<T> {
@@ -648,6 +737,29 @@ fn unavailable_note<'a>(supported: bool) -> Element<'a, HomeViewMessage> {
         return row![].into();
     }
     text(image_sources::UNAVAILABLE).size(11).into()
+}
+
+/// Diz se a janela Iced recebe arquivos soltos: o `winit` 0.30 só entrega `FileDropped` no X11,
+/// no Windows e no macOS, não no Wayland.
+/// Input: nenhum | Output: `false` no Linux com `WAYLAND_DISPLAY` definido; `true` nos demais.
+fn drop_supported() -> bool {
+    !(cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some())
+}
+
+/// Envolve um botão com a dica exibida ao passar o mouse, abaixo dele.
+/// Input: `content` (o botão) e `tip` com o texto da dica | Output: `Element` com o `tooltip`.
+fn with_tip<'a>(
+    content: impl Into<Element<'a, HomeViewMessage>>,
+    tip: &'a str,
+) -> Element<'a, HomeViewMessage> {
+    tooltip(
+        content,
+        container(text(tip).size(12))
+            .padding(6)
+            .style(container::rounded_box),
+        tooltip::Position::Bottom,
+    )
+    .into()
 }
 
 /// Linha de um campo do painel: rótulo à esquerda e controle à direita.
@@ -764,3 +876,7 @@ mod tests {
 #[cfg(test)]
 #[path = "tests/home_settings_acceptance.rs"]
 mod home_settings_acceptance;
+
+#[cfg(test)]
+#[path = "tests/home_i18n_acceptance.rs"]
+mod home_i18n_acceptance;
