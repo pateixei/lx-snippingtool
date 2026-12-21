@@ -4,7 +4,7 @@
 //! comando ou das preferências), a lista de capturas recentes exibida e as intenções emitidas por
 //! cada botão, além de ordenar e rotular as entradas do histórico mais recentes.
 //! Principais itens: `MAX_RECENTS`, `HOME_MODES`, `RecentItem`, `age_label`, `recent_items`,
-//! `mode_label`, `HomeMessage`, `HomeIntent` e `HomeState`.
+//! `recent_items_in`, `mode_label`, `HomeMessage`, `HomeIntent` e `HomeState`.
 //! Última alteração: 2026-12-21
 
 use std::cmp::Reverse;
@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use std::time::SystemTime;
 
 use crate::config::{is_valid_delay, AppConfig, CaptureMode};
+use crate::i18n::{age_text, Language};
 use crate::launch::CaptureCommand;
 use crate::storage::SnipEntry;
 
@@ -56,13 +57,18 @@ pub fn age_label(age_secs: u64) -> String {
     }
 }
 
-/// Seleciona as capturas mais recentes, da mais nova para a mais antiga, e rotula suas idades.
-/// Input: `entries` do histórico, `now` instante de referência e `max` limite de itens |
-/// Output: `Vec<RecentItem>` ordenado (ordenação estável: empates mantêm a ordem de entrada).
+/// Seleciona capturas recentes traduzidas no idioma escolhido e rotula suas idades.
+/// Input: `lang` idioma, `entries` do histórico, `now` instante de referência e `max` limite de itens |
+/// Output: `Vec<RecentItem>` ordenado da mais nova para a mais antiga, com rótulo de `age_text`.
 ///
-/// A ordenação é estável: empates em `created_at` mantêm a ordem de entrada.
-/// Datas no futuro rendem o rótulo "agora há pouco".
-pub fn recent_items(entries: &[SnipEntry], now: SystemTime, max: usize) -> Vec<RecentItem> {
+/// A ordenação é estável: empates em `created_at` mantêm a ordem de entrada. Datas no futuro
+/// tenham idade zero.
+pub fn recent_items_in(
+    lang: Language,
+    entries: &[SnipEntry],
+    now: SystemTime,
+    max: usize,
+) -> Vec<RecentItem> {
     let mut ordered: Vec<&SnipEntry> = entries.iter().collect();
     ordered.sort_by_key(|entry| Reverse(entry.created_at));
     ordered
@@ -75,10 +81,21 @@ pub fn recent_items(entries: &[SnipEntry], now: SystemTime, max: usize) -> Vec<R
                 .unwrap_or(0);
             RecentItem {
                 path: entry.path.clone(),
-                label: age_label(age_secs),
+                label: age_text(lang, age_secs),
             }
         })
         .collect()
+}
+
+/// Seleciona as capturas mais recentes, da mais nova para a mais antiga, e rotula suas idades.
+/// Input: `entries` do histórico, `now` instante de referência e `max` limite de itens |
+/// Output: `Vec<RecentItem>` ordenado (ordenação estável: empates mantêm a ordem de entrada).
+///
+/// A ordenação é estável: empates em `created_at` mantêm a ordem de entrada.
+/// Datas no futuro rendem o rótulo "agora há pouco".
+/// Equivale a `recent_items_in(Language::PtBr, entries, now, max)`.
+pub fn recent_items(entries: &[SnipEntry], now: SystemTime, max: usize) -> Vec<RecentItem> {
+    recent_items_in(Language::PtBr, entries, now, max)
 }
 
 /// Traduz um modo de captura para o rótulo exibido na interface.
