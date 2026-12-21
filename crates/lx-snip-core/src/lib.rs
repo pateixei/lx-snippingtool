@@ -3,8 +3,8 @@
 //! geometria de seleção, configuração e preferências da Fase 2, intenção de lançamento a partir da
 //! CLI, histórico em disco, cena de anotações, exportação destrutiva, importação limitada de imagens, coordenador de captura,
 //! traits de plataforma, plano puro de salvamento de capturas e telemetria).
-//! Principais itens: `capture`, `config`, `delivery`, `export`, `flow`, `geometry`, `import`, `launch`, `platform`,
-//! `save_plan`, `scene`, `settings`, `storage` e `telemetry`.
+//! Principais itens: `capture`, `config`, `delivery`, `export`, `flow`, `geometry`, `import`, `launch`,
+//! `platform`, `prefs_form`, `save_plan`, `scene`, `settings`, `storage` e `telemetry`.
 //! Última alteração: 2026-12-21
 
 #![warn(missing_docs)]
@@ -18,6 +18,7 @@ pub mod geometry;
 pub mod import;
 pub mod launch;
 pub mod platform;
+pub mod prefs_form;
 pub mod save_plan;
 pub mod scene;
 pub mod settings;
