@@ -1,8 +1,11 @@
 //! Módulo: `lx_snip_core`
-//! Objetivos: Fornecer a biblioteca central do `lx-snippingtool` (contratos de captura, política de entrega, geometria de seleção, configuração, histórico em disco, cena de anotações, exportação destrutiva, coordenador de captura, traits de plataforma e telemetria).
-//! Principais itens: `capture`, `config`, `delivery`, `export`, `flow`, `geometry`, `platform`, `scene`,
-//! `storage` e `telemetry`.
-//! Última alteração: 2026-12-19
+//! Objetivos: Fornecer a biblioteca central do `lx-snippingtool` (contratos de captura, política de entrega,
+//! geometria de seleção, configuração e preferências da Fase 2, intenção de lançamento a partir da
+//! CLI, histórico em disco, cena de anotações, exportação destrutiva, importação limitada de imagens, estado da tela inicial e coordenador de captura,
+//! traits de plataforma, plano puro de salvamento de capturas e telemetria).
+//! Principais itens: `capture`, `config`, `delivery`, `export`, `flow`, `geometry`, `home`, `import`, `launch`,
+//! `platform`, `prefs_form`, `save_plan`, `scene`, `settings`, `storage` e `telemetry`.
+//! Última alteração: 2026-12-21
 
 #![warn(missing_docs)]
 
@@ -12,7 +15,13 @@ pub mod delivery;
 pub mod export;
 pub mod flow;
 pub mod geometry;
+pub mod home;
+pub mod import;
+pub mod launch;
 pub mod platform;
+pub mod prefs_form;
+pub mod save_plan;
 pub mod scene;
+pub mod settings;
 pub mod storage;
 pub mod telemetry;

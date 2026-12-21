@@ -13,7 +13,7 @@ usage() {
 Usage: scripts/quality-gate.sh [options]
 
 Options:
-  --task <name>       Task scope: general (default), core, unit-tests, docs, pr-triage
+  --task <name>       Task scope: general (default), core, app, unit-tests, docs, pr-triage
   --base <git-ref>    Compare commits from <git-ref>...HEAD in addition to working tree changes (default: HEAD)
   --allow-protected   Allow modifications to protected files and to tests that already exist
   --skip-tests        Skip Layer 4 (still runs Layers 1-3)
@@ -57,7 +57,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "$TASK" in
-  general|core|unit-tests|docs|pr-triage) ;;
+  general|core|app|unit-tests|docs|pr-triage) ;;
   *)
     echo "error: unknown --task '$TASK'" >&2
     exit 2
@@ -95,6 +95,9 @@ def scope_ok(path):
         return False
     if task == "core":
         return path.startswith("crates/lx-snip-core/")
+    if task == "app":
+        return (path.startswith("crates/lx-snippingtool/")
+                or path == "packaging/io.github.lx_snippingtool.SnippingTool.desktop")
     if task == "docs":
         return path.startswith("docs/") or path.endswith(".md")
     return True

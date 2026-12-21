@@ -1,7 +1,7 @@
 //! Módulo: `editor`
 //! Objetivos: Implementar a janela do editor de anotações de capturas de tela no estilo Windows 11 Snipping Tool (temas Claro/Escuro), suportando desenho livre, estilos de linha (sólida, pontilhada, tracejada), marca-texto, spray, borracha, curvas Catmull-Rom/Bézier, formas geométricas (retângulo, esfera/elipse, linha, seta, seta dupla), tarja de vidro fosco fumê (desfoque forte + camada escura 50% + dispersão estocástica), recorte, zoom interativo (`Ctrl+MouseScroll`, `Ctrl+0/+/-`) e panorâmica, cores personalizadas via seletor do sistema (`GTK4`/`zenity` no Linux; `ChooseColorW` no Windows), desfazer/refazer, cópia e exportação PNG/JPEG (`ashpd` no Linux; `GetSaveFileNameW` no Windows).
 //! Principais itens: `UiTheme`, `EditorTool`, `EditorMessage`, `EditorAction`, `EditorState`, `EditorCanvas`, `MIN_ZOOM`, `MAX_ZOOM`, `ZOOM_STEP_FACTOR`, `pick_color_via_system`, `save_as_via_portal`
-//! Última alteração: 2026-11-26
+//! Última alteração: 2026-12-21
 
 use std::path::PathBuf;
 
@@ -125,7 +125,7 @@ pub enum EditorTool {
 }
 
 /// Mensagens de interação e eventos assíncronos processados pelo editor de anotações.
-/// Armazena: eventos de seleção de ferramenta/estilo de linha/cor/espessura, seletor de cores do sistema, ponteiro, desfazer/refazer, recorte, exportação, histórico, tema e controles de janela | Principais métodos: nenhum (tipo de mensagem)
+/// Armazena: eventos de seleção de ferramenta/estilo de linha/cor/espessura, seletor de cores do sistema, ponteiro, desfazer/refazer, recorte, exportação, histórico, ajustes, tema e controles de janela | Principais métodos: nenhum (tipo de mensagem)
 #[derive(Debug, Clone)]
 pub enum EditorMessage {
     /// Switch active annotation tool.
@@ -164,6 +164,8 @@ pub enum EditorMessage {
     SaveAs,
     /// Result of Save As portal + file write.
     SaveCompleted(Result<Option<PathBuf>, String>),
+    /// Open the Settings window (another process) from the editor.
+    OpenSettings,
     /// Trigger a new capture from the editor.
     NewCapture,
     /// Open Snip History browser from the editor.
@@ -195,7 +197,7 @@ pub enum EditorMessage {
 }
 
 /// Ação externa solicitada ao controlador principal por `EditorState::update`.
-/// Armazena: variantes `CopyAndExit`, `RunSaveAs`, `PickCustomColor`, `NewCapture` e `OpenHistory` | Principais métodos: nenhum (enumeração de saída)
+/// Armazena: variantes `CopyAndExit`, `RunSaveAs`, `PickCustomColor`, `NewCapture`, `OpenHistory` e `OpenSettings` | Principais métodos: nenhum (enumeração de saída)
 #[derive(Debug, Clone)]
 pub enum EditorAction {
     /// Exported PNG bytes ready to be saved to `SnipStore` and handed to `ClipboardBackend`.
@@ -218,6 +220,8 @@ pub enum EditorAction {
         /// Initial color to pre-fill in the color dialog.
         initial: SceneColor,
     },
+    /// Open the Settings window in another process, keeping this editor open.
+    OpenSettings,
     /// Start a new screen capture.
     NewCapture,
     /// Open Snip History window.
@@ -728,6 +732,10 @@ impl EditorState {
                 self.commit_curve_waypoints();
                 Some(EditorAction::OpenHistory)
             }
+            EditorMessage::OpenSettings => {
+                self.commit_curve_waypoints();
+                Some(EditorAction::OpenSettings)
+            }
             EditorMessage::ToggleTheme => {
                 self.theme = match self.theme {
                     UiTheme::Light => UiTheme::Dark,
@@ -827,6 +835,18 @@ impl EditorState {
         .style(win11_card_btn(p))
         .on_press(EditorMessage::OpenHistory);
 
+        let settings_btn = button(
+            row![
+                icons::icon(icons::ICON_SETTINGS, 14.0, p.text),
+                text("Ajustes").size(13).color(p.text),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .padding([6, 12])
+        .style(win11_card_btn(p))
+        .on_press(EditorMessage::OpenSettings);
+
         let mut undo_btn = button(icons::icon(icons::ICON_UNDO, 14.0, p.text))
             .padding([6, 9])
             .style(win11_card_btn(p));
@@ -841,9 +861,16 @@ impl EditorState {
             redo_btn = redo_btn.on_press(EditorMessage::Redo);
         }
 
-        let mut left_header = row![new_btn, history_btn, v_divider(p), undo_btn, redo_btn]
-            .spacing(6)
-            .align_y(Alignment::Center);
+        let mut left_header = row![
+            new_btn,
+            history_btn,
+            settings_btn,
+            v_divider(p),
+            undo_btn,
+            redo_btn
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
 
         if self.scene.crop_rect.is_some() {
             left_header = left_header.push(

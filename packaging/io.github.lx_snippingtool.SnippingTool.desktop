@@ -3,13 +3,13 @@ Type=Application
 Name=Snipping Tool
 GenericName=Screen Capture & Annotation
 Comment=Capture, annotate, and redact screen snips
-Exec=lx-snippingtool --mode rect
+Exec=lx-snippingtool --home
 Icon=accessories-screenshot
 Terminal=false
 Categories=Utility;Graphics;
 Keywords=screenshot;snip;capture;annotation;redact;
 StartupWMClass=lx-snippingtool
-Actions=NewSnip;History;
+Actions=NewSnip;History;Settings;
 
 [Desktop Action NewSnip]
 Name=New Snip
@@ -18,3 +18,8 @@ Exec=lx-snippingtool --mode rect
 [Desktop Action History]
 Name=Snip History
 Exec=lx-snippingtool --history
+
+[Desktop Action Settings]
+Name=Settings
+Name[pt_BR]=Ajustes
+Exec=lx-snippingtool --settings

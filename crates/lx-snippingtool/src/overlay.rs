@@ -1,7 +1,7 @@
 //! Módulo: `overlay`
 //! Objetivos: Exibir o overlay congelado multimonitor de seleção visual (retângulo, livre, janela, tela cheia) e a barra flutuante de Nível 1 e Nível 2 para iniciar captura de imagem ou gravação de vídeo.
 //! Principais itens: `RecordTarget`, `OverlayMessage`, `OverlayOutcome`, `OverlayState`, `OverlayCanvas`, `crop_selection`, `crop_captured_selection`
-//! Última alteração: 2026-12-19
+//! Última alteração: 2026-12-21
 
 use iced::mouse;
 use iced::widget::canvas::{self, Frame, Geometry, Path, Stroke};
@@ -89,7 +89,7 @@ pub enum OverlayOutcome {
 }
 
 /// Estado completo do overlay de seleção congelada e da barra de ferramentas flutuante.
-/// Armazena: `captured`, `bg_handle`, `mode`, `supports_window_mode`, `windows`, `hovered_window`, `drag_start`, `drag_current`, `lasso_points`, `delay_secs`, `delay_menu`, `record_target`, `record_system_audio`, `record_mic`, `dark_theme` | Principais métodos: `new`, `with_dark_theme`, `update`, `view`, `view_mode_bar`
+/// Armazena: `captured`, `bg_handle`, `mode`, `supports_window_mode`, `windows`, `hovered_window`, `drag_start`, `drag_current`, `lasso_points`, `delay_secs`, `delay_menu`, `record_target`, `record_system_audio`, `record_mic`, `dark_theme`, `dim_alpha` | Principais métodos: `new`, `with_dark_theme`, `with_dim_alpha`, `update`, `view`, `view_mode_bar`
 #[derive(Debug, Clone)]
 pub struct OverlayState {
     /// Full captured desktop image.
@@ -122,7 +122,12 @@ pub struct OverlayState {
     pub record_mic: bool,
     /// Whether the floating toolbar should use dark Adwaita colors matching the system theme.
     pub dark_theme: bool,
+    /// Opacidade do escurecimento do fundo congelado, entre `0.0` e `1.0`.
+    pub dim_alpha: f32,
 }
+
+/// Alfa padrão do escurecimento (o valor fixo anterior).
+const DEFAULT_DIM_ALPHA: f32 = 0.38;
 
 impl OverlayState {
     /// Inicializa o estado do overlay a partir da imagem desktop capturada e preferências iniciais.
@@ -155,6 +160,7 @@ impl OverlayState {
             record_system_audio: true,
             record_mic: false,
             dark_theme: false,
+            dim_alpha: DEFAULT_DIM_ALPHA,
         }
     }
 
@@ -162,6 +168,17 @@ impl OverlayState {
     /// Input: `mut self`, `dark` (`bool`) | Output: `Self` com `dark_theme` atualizado
     pub fn with_dark_theme(mut self, dark: bool) -> Self {
         self.dark_theme = dark;
+        self
+    }
+
+    /// Define a opacidade do escurecimento do fundo congelado.
+    /// Input: `mut self`, `alpha` (`0.0..=1.0`; fora disso é limitado) | Output: `Self` atualizado.
+    pub fn with_dim_alpha(mut self, alpha: f32) -> Self {
+        self.dim_alpha = if alpha.is_finite() {
+            alpha.clamp(0.0, 1.0)
+        } else {
+            DEFAULT_DIM_ALPHA
+        };
         self
     }
 
@@ -932,7 +949,7 @@ impl<'a> canvas::Program<OverlayMessage> for OverlayCanvas<'a> {
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
         let mut frame = Frame::new(renderer, bounds.size());
-        let dim = Color::from_rgba(0.0, 0.0, 0.0, 0.38);
+        let dim = Color::from_rgba(0.0, 0.0, 0.0, self.state.dim_alpha);
 
         let has_rect = (self.state.mode == CaptureMode::Rect
             || (self.state.mode == CaptureMode::Record
@@ -1353,5 +1370,20 @@ mod tests {
         let st =
             OverlayState::new(captured, CaptureMode::Rect, 0, false, vec![]).with_dark_theme(true);
         assert!(st.dark_theme);
+    }
+
+    #[test]
+    fn dim_alpha_defaults_and_clamps_to_the_configured_range() {
+        let captured = CapturedImage {
+            rgba: vec![0u8; 2 * 2 * 4],
+            width: 2,
+            height: 2,
+            outputs: vec![],
+        };
+        let new_state = || OverlayState::new(captured.clone(), CaptureMode::Rect, 0, false, vec![]);
+        assert_eq!(new_state().dim_alpha, 0.38);
+        assert_eq!(new_state().with_dim_alpha(0.5).dim_alpha, 0.5);
+        assert_eq!(new_state().with_dim_alpha(2.0).dim_alpha, 1.0);
+        assert_eq!(new_state().with_dim_alpha(f32::NAN).dim_alpha, 0.38);
     }
 }

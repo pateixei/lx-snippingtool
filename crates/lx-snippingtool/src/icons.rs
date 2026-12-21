@@ -1,7 +1,7 @@
 //! Módulo: `icons`
 //! Objetivos: Fornecer ícones vetoriais SVG inspirados no Windows 11 e utilitários de renderização tintada no `iced`.
 //! Principais itens: constantes `ICON_*` e função `icon`.
-//! Última alteração: 2026-12-19
+//! Última alteração: 2026-12-21
 
 use iced::widget::svg;
 use iced::{Color, Length};
@@ -35,6 +35,8 @@ pub const ICON_NEW: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox=
 pub const ICON_SAVE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><path d="M3 2.5h8l2.5 2.5v8.5h-11v-11z"/><path d="M5.5 2.5v3.5h4.5V2.5M5 13.5v-4h6v4"/></svg>"#;
 pub const ICON_COPY: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><rect x="5.5" y="5.5" width="8" height="8" rx="1.2"/><path d="M10.5 5.5V3.5a1 1 0 00-1-1h-6a1 1 0 00-1 1v6a1 1 0 001 1h2"/></svg>"#;
 pub const ICON_HISTORY: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M2.8 8a5.2 5.2 0 101.2-3.4M2.5 2.8v2.4h2.4M8 5.5V8l2 1.2"/></svg>"#;
+/// Ícone de engrenagem do botão "Ajustes" do editor.
+pub const ICON_SETTINGS: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="8" r="4.2"/><circle cx="8" cy="8" r="1.7"/><path stroke-width="2.2" d="M8 1.6v2.2M8 12.2v2.2M1.6 8h2.2M12.2 8h2.2M3.5 3.5l1.55 1.55M10.95 10.95l1.55 1.55M12.5 3.5l-1.55 1.55M5.05 10.95L3.5 12.5"/></svg>"#;
 pub const ICON_THEME_SUN: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><circle cx="8" cy="8" r="3"/><path d="M8 1.8v1.6M8 12.6v1.6M1.8 8h1.6M12.6 8h1.6M3.6 3.6l1.1 1.1M11.3 11.3l1.1 1.1M12.4 3.6l-1.1 1.1M4.7 11.3l-1.1 1.1"/></svg>"#;
 pub const ICON_THEME_MOON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12.8 10.2A5.2 5.2 0 015.8 3.2a5.2 5.2 0 107 7z"/></svg>"#;
 pub const ICON_PALETTE_ADD: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="8" cy="8" r="5.5" stroke-dasharray="2.2 1.8"/><path d="M8 5.5v5M5.5 8h5"/></svg>"#;
