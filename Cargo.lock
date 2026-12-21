@@ -2711,7 +2711,7 @@ checksum = "234cf4f4a04dc1f57e24b96cc0cd600cf2af460d4161ac5ecdd0af8e1f3b2a38"
 
 [[package]]
 name = "lx-snip-core"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "directories",
  "image 0.25.10",
@@ -2728,7 +2728,7 @@ dependencies = [
 
 [[package]]
 name = "lx-snippingtool"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "ashpd",
  "clap",
