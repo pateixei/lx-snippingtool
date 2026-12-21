@@ -80,6 +80,12 @@ APP_CSS = """
     background-color: alpha(currentColor, 0.035);
     padding: 5px 14px;
 }
+.zoom-pill-btn {
+    min-height: 18px;
+    min-width: 0;
+    padding: 1px 6px;
+    border-radius: 5px;
+}
 """
 
 TOOL_SVG_TEMPLATES = {
@@ -873,6 +879,10 @@ def build_editor(app, base_png_bytes: bytes, img_w: int, img_h: int, initial_dar
     base_data = base_surface.get_data()
     base_stride = base_surface.get_stride()
 
+    MIN_ZOOM = 0.25
+    MAX_ZOOM = 16.0
+    ZOOM_STEP_FACTOR = 1.15
+
     state = {
         "closed_by_host": False,
         "emitted_close": False,
@@ -884,6 +894,13 @@ def build_editor(app, base_png_bytes: bytes, img_w: int, img_h: int, initial_dar
         "width": 4.0,
         "ops": [],
         "crop_rect": None,
+        "zoom": 1.0,
+        "pan_x": 0.0,
+        "pan_y": 0.0,
+        "cursor_pos": None,
+        "panning": False,
+        "pan_start_x": 0.0,
+        "pan_start_y": 0.0,
         "dragging": False,
         "drag_start": None,
         "drag_current": None,
@@ -1372,6 +1389,7 @@ def build_editor(app, base_png_bytes: bytes, img_w: int, img_h: int, initial_dar
     # Bottom status bar flush across the window
     status_row = Gtk.Box(
         orientation=Gtk.Orientation.HORIZONTAL,
+        spacing=8,
     )
     status_row.add_css_class("status-bar-strip")
     status_label = Gtk.Label(
@@ -1382,10 +1400,24 @@ def build_editor(app, base_png_bytes: bytes, img_w: int, img_h: int, initial_dar
     )
     status_label.add_css_class("caption")
     status_label.add_css_class("dim-label")
+    zoom_btn = Gtk.Button(
+        label="100%",
+        tooltip_text="Zoom atual — Ctrl+Scroll para aproximar/afastar • Clique ou Ctrl+0 para redefinir",
+        halign=Gtk.Align.END,
+    )
+    zoom_btn.add_css_class("flat")
+    zoom_btn.add_css_class("caption")
+    zoom_btn.add_css_class("dim-label")
+    zoom_btn.add_css_class("zoom-pill-btn")
+    sep_zoom_lbl = Gtk.Label(label="•", halign=Gtk.Align.END)
+    sep_zoom_lbl.add_css_class("caption")
+    sep_zoom_lbl.add_css_class("dim-label")
     dim_label = Gtk.Label(label=f"{img_w} × {img_h} px", halign=Gtk.Align.END)
     dim_label.add_css_class("caption")
     dim_label.add_css_class("dim-label")
     status_row.append(status_label)
+    status_row.append(zoom_btn)
+    status_row.append(sep_zoom_lbl)
     status_row.append(dim_label)
     root.append(status_row)
 
@@ -1423,16 +1455,41 @@ def build_editor(app, base_png_bytes: bytes, img_w: int, img_h: int, initial_dar
         else:
             dim_label.set_label(f"{img_w} × {img_h} px")
 
+    def update_zoom_ui():
+        pct = int(round(state["zoom"] * 100.0))
+        zoom_btn.set_label(f"{pct}%")
+        is_zoomed = abs(state["zoom"] - 1.0) > 0.01
+        if is_zoomed:
+            zoom_btn.remove_css_class("dim-label")
+            zoom_btn.add_css_class("accent")
+        else:
+            zoom_btn.remove_css_class("accent")
+            zoom_btn.add_css_class("dim-label")
+
+    def clamp_pan(w: float, h: float, draw_w: float, draw_h: float, pan_x: float, pan_y: float):
+        pad = 24.0
+        avail_w = max(w - pad, 1.0)
+        avail_h = max(h - pad, 1.0)
+        max_pan_x = max((draw_w - avail_w) * 0.5, 0.0)
+        max_pan_y = max((draw_h - avail_h) * 0.5, 0.0)
+        return (
+            max(-max_pan_x, min(max_pan_x, pan_x)),
+            max(-max_pan_y, min(max_pan_y, pan_y)),
+        )
+
     def fit_rect(w: float, h: float):
         vx, vy, vw, vh, _ = visible_crop_bounds()
         pad = 24.0
         avail_w = max(w - pad, 1.0)
         avail_h = max(h - pad, 1.0)
-        scale = min(avail_w / max(vw, 1), avail_h / max(vh, 1), 1.0)
+        base_scale = min(avail_w / max(vw, 1), avail_h / max(vh, 1), 1.0)
+        zoom = max(MIN_ZOOM, min(MAX_ZOOM, state["zoom"]))
+        scale = base_scale * zoom
         draw_w = vw * scale
         draw_h = vh * scale
-        frame_x = (w - draw_w) * 0.5
-        frame_y = (h - draw_h) * 0.5
+        eff_px, eff_py = clamp_pan(w, h, draw_w, draw_h, state["pan_x"], state["pan_y"])
+        frame_x = (w - draw_w) * 0.5 + eff_px
+        frame_y = (h - draw_h) * 0.5 + eff_py
         return (
             frame_x,
             frame_y,
@@ -1444,6 +1501,35 @@ def build_editor(app, base_png_bytes: bytes, img_w: int, img_h: int, initial_dar
             float(vw),
             float(vh),
         )
+
+    def apply_zoom_at(factor: float, anchor_x: float, anchor_y: float):
+        if not (math.isfinite(factor) and factor > 0.0):
+            return
+        w = max(float(area.get_width()), 1.0)
+        h = max(float(area.get_height()), 1.0)
+        old_fx, old_fy, old_dw, old_dh, _, _, _, _, _ = fit_rect(w, h)
+        old_zoom = max(MIN_ZOOM, min(MAX_ZOOM, state["zoom"]))
+        new_zoom = max(MIN_ZOOM, min(MAX_ZOOM, old_zoom * factor))
+        ratio = new_zoom / old_zoom
+        new_dw = old_dw * ratio
+        new_dh = old_dh * ratio
+        new_fx = anchor_x - (anchor_x - old_fx) * ratio
+        new_fy = anchor_y - (anchor_y - old_fy) * ratio
+        raw_pan_x = new_fx - (w - new_dw) * 0.5
+        raw_pan_y = new_fy - (h - new_dh) * 0.5
+        state["zoom"] = new_zoom
+        state["pan_x"], state["pan_y"] = clamp_pan(w, h, new_dw, new_dh, raw_pan_x, raw_pan_y)
+        update_zoom_ui()
+        area.queue_draw()
+
+    def reset_zoom():
+        state["zoom"] = 1.0
+        state["pan_x"] = 0.0
+        state["pan_y"] = 0.0
+        update_zoom_ui()
+        area.queue_draw()
+
+    zoom_btn.connect("clicked", lambda _b: reset_zoom())
 
     def to_image_point(w: float, h: float, cx: float, cy: float):
         fx, fy, fw, fh, _, vx, vy, vw, vh = fit_rect(w, h)
@@ -1901,6 +1987,8 @@ def build_editor(app, base_png_bytes: bytes, img_w: int, img_h: int, initial_dar
         cr.translate(fx, fy)
         cr.scale(scale, scale)
         cr.set_source_surface(base_surface, 0.0, 0.0)
+        if scale >= 2.0:
+            cr.get_source().set_filter(cairo.FILTER_NEAREST)
         cr.paint()
         cr.restore()
 
@@ -2074,11 +2162,13 @@ def build_editor(app, base_png_bytes: bytes, img_w: int, img_h: int, initial_dar
     area.set_draw_func(on_draw)
 
     drag = Gtk.GestureDrag()
+    drag.set_button(1)
     drag_origin = {"x": 0.0, "y": 0.0}
 
     def on_drag_begin(_g, sx, sy):
         drag_origin["x"] = sx
         drag_origin["y"] = sy
+        state["cursor_pos"] = (sx, sy)
         pt = to_image_point(area.get_width(), area.get_height(), sx, sy)
         state["dragging"] = True
         state["drag_start"] = pt
@@ -2303,21 +2393,108 @@ def build_editor(app, base_png_bytes: bytes, img_w: int, img_h: int, initial_dar
     drag.connect("cancel", on_drag_cancel)
     area.add_controller(drag)
 
+    pan_drag = Gtk.GestureDrag()
+    pan_drag.set_button(2)
+
+    def on_pan_begin(_g, sx, sy):
+        state["cursor_pos"] = (sx, sy)
+        if state["zoom"] <= 1.0 + 1e-4 or state["dragging"]:
+            return
+        w = max(float(area.get_width()), 1.0)
+        h = max(float(area.get_height()), 1.0)
+        fx, fy, dw, dh, _, _, _, _, _ = fit_rect(w, h)
+        state["panning"] = True
+        state["pan_start_x"] = fx - (w - dw) * 0.5
+        state["pan_start_y"] = fy - (h - dh) * 0.5
+
+    def on_pan_update(_g, ox, oy):
+        if not state["panning"]:
+            return
+        w = max(float(area.get_width()), 1.0)
+        h = max(float(area.get_height()), 1.0)
+        _, _, dw, dh, _, _, _, _, _ = fit_rect(w, h)
+        state["pan_x"], state["pan_y"] = clamp_pan(
+            w,
+            h,
+            dw,
+            dh,
+            state["pan_start_x"] + ox,
+            state["pan_start_y"] + oy,
+        )
+        area.queue_draw()
+
+    def on_pan_end(_g, _ox, _oy):
+        state["panning"] = False
+
+    def on_pan_cancel(_g, _seq):
+        state["panning"] = False
+
+    pan_drag.connect("drag-begin", on_pan_begin)
+    pan_drag.connect("drag-update", on_pan_update)
+    pan_drag.connect("drag-end", on_pan_end)
+    pan_drag.connect("cancel", on_pan_cancel)
+    area.add_controller(pan_drag)
+
     motion = Gtk.EventControllerMotion()
 
+    def on_enter(_m, x, y):
+        state["cursor_pos"] = (x, y)
+
     def on_motion(_m, x, y):
+        state["cursor_pos"] = (x, y)
         if state["tool"] == "curve" and state["curve_waypoints"] and not state["dragging"]:
             state["hover_pt"] = to_image_point(area.get_width(), area.get_height(), x, y)
             area.queue_draw()
 
     def on_leave(_m):
+        state["cursor_pos"] = None
         if state["hover_pt"] is not None:
             state["hover_pt"] = None
             area.queue_draw()
 
+    motion.connect("enter", on_enter)
     motion.connect("motion", on_motion)
     motion.connect("leave", on_leave)
     area.add_controller(motion)
+
+    scroll_ctrl = Gtk.EventControllerScroll.new(Gtk.EventControllerScrollFlags.BOTH_AXES)
+
+    def on_scroll(ctrl, dx, dy):
+        mods = ctrl.get_current_event_state()
+        ctrl_down = bool(mods & Gdk.ModifierType.CONTROL_MASK)
+        shift_down = bool(mods & Gdk.ModifierType.SHIFT_MASK)
+        is_pixel_unit = (
+            hasattr(ctrl, "get_unit")
+            and hasattr(Gdk, "ScrollUnit")
+            and ctrl.get_unit() == Gdk.ScrollUnit.SURFACE
+        )
+        w = max(float(area.get_width()), 1.0)
+        h = max(float(area.get_height()), 1.0)
+        if ctrl_down:
+            steps = (-dy / 60.0) if is_pixel_unit else (-dy)
+            steps = max(-4.0, min(4.0, steps))
+            if abs(steps) < 1e-4:
+                return False
+            factor = ZOOM_STEP_FACTOR ** steps
+            anchor = state["cursor_pos"] if state["cursor_pos"] is not None else (w * 0.5, h * 0.5)
+            apply_zoom_at(factor, anchor[0], anchor[1])
+            return True
+        if state["zoom"] > 1.0 + 1e-4:
+            step_px = 1.0 if is_pixel_unit else 40.0
+            pan_dx = -dy * step_px if (shift_down and abs(dx) < 1e-6) else (-dx * step_px)
+            pan_dy = 0.0 if (shift_down and abs(dx) < 1e-6) else (-dy * step_px)
+            fx, fy, dw, dh, _, _, _, _, _ = fit_rect(w, h)
+            cur_pan_x = fx - (w - dw) * 0.5
+            cur_pan_y = fy - (h - dh) * 0.5
+            state["pan_x"], state["pan_y"] = clamp_pan(
+                w, h, dw, dh, cur_pan_x + pan_dx, cur_pan_y + pan_dy
+            )
+            area.queue_draw()
+            return True
+        return False
+
+    scroll_ctrl.connect("scroll", on_scroll)
+    area.add_controller(scroll_ctrl)
 
     rclick = Gtk.GestureClick(button=3)
 
@@ -2361,6 +2538,21 @@ def build_editor(app, base_png_bytes: bytes, img_w: int, img_h: int, initial_dar
         if ctrl and keyval in (Gdk.KEY_s, Gdk.KEY_S):
             trigger_host_cmd({"cmd": "save"})
             return True
+        if ctrl and keyval in (Gdk.KEY_0, Gdk.KEY_KP_0):
+            reset_zoom()
+            return True
+        if ctrl and keyval in (Gdk.KEY_plus, Gdk.KEY_equal, Gdk.KEY_KP_Add):
+            w = max(float(area.get_width()), 1.0)
+            h = max(float(area.get_height()), 1.0)
+            anchor = state["cursor_pos"] if state["cursor_pos"] is not None else (w * 0.5, h * 0.5)
+            apply_zoom_at(ZOOM_STEP_FACTOR, anchor[0], anchor[1])
+            return True
+        if ctrl and keyval in (Gdk.KEY_minus, Gdk.KEY_KP_Subtract):
+            w = max(float(area.get_width()), 1.0)
+            h = max(float(area.get_height()), 1.0)
+            anchor = state["cursor_pos"] if state["cursor_pos"] is not None else (w * 0.5, h * 0.5)
+            apply_zoom_at(1.0 / ZOOM_STEP_FACTOR, anchor[0], anchor[1])
+            return True
         return False
 
     key_ctrl.connect("key-pressed", on_key_pressed)
@@ -2380,7 +2572,13 @@ def build_editor(app, base_png_bytes: bytes, img_w: int, img_h: int, initial_dar
             try:
                 payload = json.loads(line[6:])
                 state["ops"] = payload.get("ops", [])
+                prev_crop = state["crop_rect"]
                 state["crop_rect"] = payload.get("crop_rect")
+                if state["crop_rect"] != prev_crop:
+                    state["zoom"] = 1.0
+                    state["pan_x"] = 0.0
+                    state["pan_y"] = 0.0
+                    update_zoom_ui()
                 undo_btn.set_sensitive(bool(payload.get("can_undo", False)))
                 redo_btn.set_sensitive(bool(payload.get("can_redo", False)))
                 reset_crop_btn.set_visible(state["crop_rect"] is not None)

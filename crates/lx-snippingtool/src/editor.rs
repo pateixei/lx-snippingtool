@@ -1,10 +1,11 @@
 //! Módulo: `editor`
-//! Objetivos: Implementar a janela do editor de anotações de capturas de tela no estilo Windows 11 Snipping Tool (temas Claro/Escuro), suportando desenho livre, estilos de linha (sólida, pontilhada, tracejada), marca-texto, spray, borracha, curvas Catmull-Rom/Bézier, formas geométricas (retângulo, esfera/elipse, linha, seta, seta dupla), tarja de vidro fosco fumê (desfoque forte + camada escura 50% + dispersão estocástica), recorte, cores personalizadas via seletor do sistema (`GTK4`/`zenity` no Linux; `ChooseColorW` no Windows), desfazer/refazer, cópia e exportação PNG/JPEG (`ashpd` no Linux; `GetSaveFileNameW` no Windows).
-//! Principais itens: `UiTheme`, `EditorTool`, `EditorMessage`, `EditorAction`, `EditorState`, `EditorCanvas`, `pick_color_via_system`, `save_as_via_portal`
-//! Última alteração: 2026-11-20
+//! Objetivos: Implementar a janela do editor de anotações de capturas de tela no estilo Windows 11 Snipping Tool (temas Claro/Escuro), suportando desenho livre, estilos de linha (sólida, pontilhada, tracejada), marca-texto, spray, borracha, curvas Catmull-Rom/Bézier, formas geométricas (retângulo, esfera/elipse, linha, seta, seta dupla), tarja de vidro fosco fumê (desfoque forte + camada escura 50% + dispersão estocástica), recorte, zoom interativo (`Ctrl+MouseScroll`, `Ctrl+0/+/-`) e panorâmica, cores personalizadas via seletor do sistema (`GTK4`/`zenity` no Linux; `ChooseColorW` no Windows), desfazer/refazer, cópia e exportação PNG/JPEG (`ashpd` no Linux; `GetSaveFileNameW` no Windows).
+//! Principais itens: `UiTheme`, `EditorTool`, `EditorMessage`, `EditorAction`, `EditorState`, `EditorCanvas`, `MIN_ZOOM`, `MAX_ZOOM`, `ZOOM_STEP_FACTOR`, `pick_color_via_system`, `save_as_via_portal`
+//! Última alteração: 2026-11-26
 
 use std::path::PathBuf;
 
+use iced::keyboard;
 use iced::mouse;
 use iced::widget::canvas::{self, Frame, Geometry, LineCap, LineDash, LineJoin, Path, Stroke};
 use iced::widget::{button, container, row, text, Column};
@@ -19,6 +20,15 @@ use crate::icons;
 
 /// Quantidade máxima de cores personalizadas que podem ser adicionadas pelo seletor do sistema.
 pub const MAX_CUSTOM_COLORS: usize = 3;
+
+/// Fator mínimo de zoom permitido na visualização do editor (`25%`).
+pub const MIN_ZOOM: f32 = 0.25;
+
+/// Fator máximo de zoom permitido na visualização do editor (`1600%`).
+pub const MAX_ZOOM: f32 = 16.0;
+
+/// Fator multiplicativo aplicado a cada degrau de `Ctrl+MouseScroll` ou atalho `Ctrl++`/`Ctrl+-`.
+pub const ZOOM_STEP_FACTOR: f32 = 1.15;
 
 /// Esquema visual Fluent do editor alternando entre modo claro e escuro.
 /// Armazena: variantes `Light` e `Dark` | Principais métodos: `from_dark`, `palette`
@@ -160,6 +170,28 @@ pub enum EditorMessage {
     OpenHistory,
     /// Toggle between Windows 11 Light and Dark themes.
     ToggleTheme,
+    /// Zoom the canvas around a local cursor anchor inside `bounds`.
+    ZoomAt {
+        /// Multiplicative zoom delta factor (`> 1.0` zooms in, `< 1.0` zooms out).
+        factor: f32,
+        /// Cursor position relative to the canvas bounds origin.
+        anchor: IcedPoint,
+        /// Current canvas widget bounds used for fit and pan clamping.
+        bounds: Rectangle,
+    },
+    /// Step zoom around the center of the canvas viewport (`Ctrl++` / `Ctrl+-`).
+    ZoomStep(f32),
+    /// Pan the zoomed canvas viewport by a delta in widget pixels.
+    PanBy {
+        /// Horizontal pan offset delta in widget pixels.
+        dx: f32,
+        /// Vertical pan offset delta in widget pixels.
+        dy: f32,
+        /// Current canvas widget bounds used for pan clamping.
+        bounds: Rectangle,
+    },
+    /// Reset canvas zoom (`1.0`) and pan (`0.0, 0.0`) back to fit view.
+    ResetZoom,
 }
 
 /// Ação externa solicitada ao controlador principal por `EditorState::update`.
@@ -193,7 +225,7 @@ pub enum EditorAction {
 }
 
 /// Estado completo da janela do editor de anotações, cena vetorial e tema ativo.
-/// Armazena: `base_rgba`, `width`, `height`, `bg_handle`, `scene`, `active_tool`, `line_style`, `active_color`, `custom_colors`, `stroke_width`, `in_progress_points`, `curve_waypoints`, `hover_point`, `curve_drag_mode`, `drag_start`, `drag_current`, `status_text`, `theme` | Principais métodos: `new`, `from_png_file`, `with_theme`, `visible_crop_bounds`, `update`, `view`
+/// Armazena: `base_rgba`, `width`, `height`, `bg_handle`, `scene`, `active_tool`, `line_style`, `active_color`, `custom_colors`, `stroke_width`, `in_progress_points`, `curve_waypoints`, `hover_point`, `curve_drag_mode`, `drag_start`, `drag_current`, `status_text`, `theme`, `zoom`, `pan_x`, `pan_y` | Principais métodos: `new`, `from_png_file`, `with_theme`, `visible_crop_bounds`, `viewport_fit_rect`, `update`, `view`
 #[derive(Debug, Clone)]
 pub struct EditorState {
     /// Base straight RGBA8 image buffer.
@@ -232,6 +264,12 @@ pub struct EditorState {
     pub status_text: Option<String>,
     /// Active Windows 11 Fluent theme (Light or Dark).
     pub theme: UiTheme,
+    /// Interactive viewport zoom multiplier (`1.0` fits inside canvas bounds).
+    pub zoom: f32,
+    /// Horizontal pan offset in canvas pixels when zoomed in.
+    pub pan_x: f32,
+    /// Vertical pan offset in canvas pixels when zoomed in.
+    pub pan_y: f32,
 }
 
 impl EditorState {
@@ -258,6 +296,9 @@ impl EditorState {
             drag_current: None,
             status_text: None,
             theme: UiTheme::Light,
+            zoom: 1.0,
+            pan_x: 0.0,
+            pan_y: 0.0,
         }
     }
 
@@ -301,6 +342,56 @@ impl EditorState {
     /// Input: `&self` | Output: tupla `(x, y, largura, altura, ativo)`.
     pub fn visible_crop_bounds(&self) -> (u32, u32, u32, u32, bool) {
         self.resolve_viewport_bounds(self.scene.crop_rect)
+    }
+
+    /// Limita o deslocamento de panorâmica (`pan_x`, `pan_y`) para manter a imagem dentro da área útil do canvas.
+    /// Input: `bounds` (`Rectangle`), `draw_w` (`f32`), `draw_h` (`f32`), `pan_x` (`f32`), `pan_y` (`f32`) | Output: tupla `(pan_x, pan_y)` limitada.
+    fn clamp_pan(
+        bounds: Rectangle,
+        draw_w: f32,
+        draw_h: f32,
+        pan_x: f32,
+        pan_y: f32,
+    ) -> (f32, f32) {
+        let pad = 24.0;
+        let avail_w = (bounds.width - pad).max(1.0);
+        let avail_h = (bounds.height - pad).max(1.0);
+        let max_pan_x = ((draw_w - avail_w) * 0.5).max(0.0);
+        let max_pan_y = ((draw_h - avail_h) * 0.5).max(0.0);
+        (
+            pan_x.clamp(-max_pan_x, max_pan_x),
+            pan_y.clamp(-max_pan_y, max_pan_y),
+        )
+    }
+
+    /// Calcula o retângulo centralizado e escalonado com `self.zoom` e `self.pan_x/pan_y` dentro de `bounds`.
+    /// Input: `&self`, `bounds` (`Rectangle`) | Output: `Rectangle` desenhado no canvas.
+    pub fn viewport_fit_rect(&self, bounds: Rectangle) -> Rectangle {
+        let (_, _, vw, vh, _) = self.visible_crop_bounds();
+        let view_w = vw.max(1) as f32;
+        let view_h = vh.max(1) as f32;
+        let pad = 24.0;
+        let avail_w = (bounds.width - pad).max(1.0);
+        let avail_h = (bounds.height - pad).max(1.0);
+        let base_scale = (avail_w / view_w).min(avail_h / view_h).min(1.0);
+        let scale = base_scale * self.zoom.clamp(MIN_ZOOM, MAX_ZOOM);
+        let draw_w = view_w * scale;
+        let draw_h = view_h * scale;
+        let (eff_px, eff_py) = Self::clamp_pan(bounds, draw_w, draw_h, self.pan_x, self.pan_y);
+        Rectangle {
+            x: (bounds.width - draw_w) * 0.5 + eff_px,
+            y: (bounds.height - draw_h) * 0.5 + eff_py,
+            width: draw_w,
+            height: draw_h,
+        }
+    }
+
+    /// Restaura o zoom (`1.0`) e zera o deslocamento de panorâmica (`0.0, 0.0`).
+    /// Input: `&mut self` | Output: `()` atualizando `zoom`, `pan_x` e `pan_y`.
+    fn reset_zoom(&mut self) {
+        self.zoom = 1.0;
+        self.pan_x = 0.0;
+        self.pan_y = 0.0;
     }
 
     /// Atualiza `bg_handle` para exibir apenas a sub-região visível definida pelo recorte ativo.
@@ -545,6 +636,7 @@ impl EditorState {
                             if rect.width >= 4.0 && rect.height >= 4.0 {
                                 self.scene.set_crop(Some(rect));
                                 self.sync_bg_handle();
+                                self.reset_zoom();
                             }
                         }
                     }
@@ -567,6 +659,7 @@ impl EditorState {
                 self.scene.undo();
                 if self.scene.crop_rect != prev_crop {
                     self.sync_bg_handle();
+                    self.reset_zoom();
                 }
                 None
             }
@@ -576,6 +669,7 @@ impl EditorState {
                 self.scene.redo();
                 if self.scene.crop_rect != prev_crop {
                     self.sync_bg_handle();
+                    self.reset_zoom();
                 }
                 None
             }
@@ -583,6 +677,7 @@ impl EditorState {
                 if self.scene.crop_rect.is_some() {
                     self.scene.set_crop(None);
                     self.sync_bg_handle();
+                    self.reset_zoom();
                 }
                 None
             }
@@ -638,6 +733,65 @@ impl EditorState {
                     UiTheme::Light => UiTheme::Dark,
                     UiTheme::Dark => UiTheme::Light,
                 };
+                None
+            }
+            EditorMessage::ZoomAt {
+                factor,
+                anchor,
+                bounds,
+            } => {
+                if factor.is_finite() && factor > 0.0 {
+                    let old_fit = self.viewport_fit_rect(bounds);
+                    let old_zoom = self.zoom.clamp(MIN_ZOOM, MAX_ZOOM);
+                    let new_zoom = (old_zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
+                    let ratio = new_zoom / old_zoom;
+                    let new_draw_w = old_fit.width * ratio;
+                    let new_draw_h = old_fit.height * ratio;
+                    let new_x = anchor.x - (anchor.x - old_fit.x) * ratio;
+                    let new_y = anchor.y - (anchor.y - old_fit.y) * ratio;
+                    let raw_pan_x = new_x - (bounds.width - new_draw_w) * 0.5;
+                    let raw_pan_y = new_y - (bounds.height - new_draw_h) * 0.5;
+                    let (pan_x, pan_y) =
+                        Self::clamp_pan(bounds, new_draw_w, new_draw_h, raw_pan_x, raw_pan_y);
+                    self.zoom = new_zoom;
+                    self.pan_x = pan_x;
+                    self.pan_y = pan_y;
+                }
+                None
+            }
+            EditorMessage::ZoomStep(factor) => {
+                if factor.is_finite() && factor > 0.0 {
+                    let old_zoom = self.zoom.clamp(MIN_ZOOM, MAX_ZOOM);
+                    let new_zoom = (old_zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
+                    let ratio = new_zoom / old_zoom;
+                    self.zoom = new_zoom;
+                    if new_zoom <= 1.0 + 1e-4 {
+                        self.pan_x = 0.0;
+                        self.pan_y = 0.0;
+                    } else {
+                        self.pan_x *= ratio;
+                        self.pan_y *= ratio;
+                    }
+                }
+                None
+            }
+            EditorMessage::PanBy { dx, dy, bounds } => {
+                if dx.is_finite() && dy.is_finite() {
+                    let fit = self.viewport_fit_rect(bounds);
+                    let cur_pan_x = fit.x - (bounds.width - fit.width) * 0.5;
+                    let cur_pan_y = fit.y - (bounds.height - fit.height) * 0.5;
+                    (self.pan_x, self.pan_y) = Self::clamp_pan(
+                        bounds,
+                        fit.width,
+                        fit.height,
+                        cur_pan_x + dx,
+                        cur_pan_y + dy,
+                    );
+                }
+                None
+            }
+            EditorMessage::ResetZoom => {
+                self.reset_zoom();
                 None
             }
         }
@@ -851,30 +1005,27 @@ impl EditorState {
                 ..Default::default()
             });
 
-        // 2. Central Recessed Canvas Well
-        let bg_image = iced::widget::container(
-            iced::widget::image(self.bg_handle.clone())
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .content_fit(iced::ContentFit::ScaleDown),
-        )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .padding(12)
-        .center_x(Length::Fill)
-        .center_y(Length::Fill);
+        // 2. Central Recessed Canvas Well (Space + layered base image + annotations overlay, strictly clipped)
+        let bg_canvas = iced::widget::canvas(EditorBgCanvas { state: self })
+            .width(Length::Fill)
+            .height(Length::Fill);
 
         let canvas_el = iced::widget::canvas(EditorCanvas { state: self })
             .width(Length::Fill)
             .height(Length::Fill);
 
-        let workspace = iced::widget::container(iced::widget::stack![bg_image, canvas_el])
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .style(move |_theme| container::Style {
-                background: Some(iced::Background::Color(p.workspace_bg)),
-                ..Default::default()
-            });
+        let workspace = iced::widget::container(iced::widget::stack![
+            iced::widget::Space::new(Length::Fill, Length::Fill),
+            bg_canvas,
+            canvas_el,
+        ])
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .clip(true)
+        .style(move |_theme| container::Style {
+            background: Some(iced::Background::Color(p.workspace_bg)),
+            ..Default::default()
+        });
 
         // 3. Integrated Right Inspector Dock (LINHA, ESPESSURA, CORES in 2-col grid)
         let mut color_items: Vec<Element<'_, EditorMessage>> = vec![
@@ -1006,13 +1157,27 @@ impl EditorState {
                 format!("{} × {} px", self.width, self.height)
             }
         };
+        let zoom_pct = (self.zoom * 100.0).round() as u32;
+        let is_zoomed = (self.zoom - 1.0).abs() > 0.01;
+        let zoom_btn = button(text(format!("{zoom_pct}%")).size(12).color(if is_zoomed {
+            p.accent
+        } else {
+            p.text_muted
+        }))
+        .padding([1, 6])
+        .style(win11_flat_btn(p, is_zoomed))
+        .on_press(EditorMessage::ResetZoom);
+
         let status_msg = self.format_status_banner();
         let status_bar = container(
             row![
                 text(status_msg).size(12).color(p.text_muted),
                 iced::widget::Space::with_width(Length::Fill),
+                zoom_btn,
+                text("•").size(12).color(p.text_muted),
                 text(dim_label).size(12).color(p.text_muted),
             ]
+            .spacing(8)
             .align_y(Alignment::Center),
         )
         .width(Length::Fill)
@@ -1580,31 +1745,87 @@ fn width_btn(
     .on_press(EditorMessage::SetStrokeWidth(width))
 }
 
+/// Camada dedicada para renderizar a imagem de fundo na mesma geometria de zoom e panorâmica antes das anotações.
+/// Armazena: `state` (`&'a EditorState`) | Principais métodos: `draw`
+struct EditorBgCanvas<'a> {
+    state: &'a EditorState,
+}
+
+impl<'a> canvas::Program<EditorMessage> for EditorBgCanvas<'a> {
+    type State = ();
+
+    /// Desenha o recorte/imagem base com interpolação linear ou vizinho mais próximo quando o zoom é alto.
+    /// Input: `&self`, `_state` (`&()`), `renderer` (`&iced::Renderer`), `_theme` (`&iced::Theme`), `bounds` (`Rectangle`), `_cursor` (`mouse::Cursor`) | Output: `Vec<Geometry>`
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &iced::Renderer,
+        _theme: &iced::Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let fit = self.state.viewport_fit_rect(bounds);
+        let (_, _, vw, _, _) = self.state.visible_crop_bounds();
+        let scale = fit.width / (vw.max(1) as f32);
+        let filter = if scale >= 2.0 {
+            iced::widget::image::FilterMethod::Nearest
+        } else {
+            iced::widget::image::FilterMethod::Linear
+        };
+        let img = canvas::Image::new(self.state.bg_handle.clone()).filter_method(filter);
+        frame.draw_image(fit, img);
+        vec![frame.into_geometry()]
+    }
+}
+
+/// Estado local de interação de ponteiro, panorâmica e teclas modificadoras do `EditorCanvas`.
+/// Armazena: `is_dragging`, `is_panning`, `last_pan_pos`, `ctrl_pressed`, `shift_pressed` | Principais métodos: `Default`
+#[derive(Debug, Default)]
+struct CanvasInteractionState {
+    is_dragging: bool,
+    is_panning: bool,
+    last_pan_pos: Option<IcedPoint>,
+    ctrl_pressed: bool,
+    shift_pressed: bool,
+}
+
+/// Converte um delta de rolagem do mouse em fator multiplicativo de zoom (`> 1.0` aproxima, `< 1.0` afasta).
+/// Input: `delta` (`mouse::ScrollDelta`) | Output: `Option<f32>` com o fator normalizado para Linux e Windows.
+fn zoom_factor_from_scroll(delta: mouse::ScrollDelta) -> Option<f32> {
+    match delta {
+        mouse::ScrollDelta::Lines { y, .. } => {
+            if !y.is_finite() || y.abs() < 1e-4 {
+                return None;
+            }
+            let steps = if y.abs() >= 2.5 {
+                (y / 3.0).clamp(-4.0, 4.0)
+            } else {
+                y.clamp(-4.0, 4.0)
+            };
+            Some(ZOOM_STEP_FACTOR.powf(steps))
+        }
+        mouse::ScrollDelta::Pixels { y, .. } => {
+            if !y.is_finite() || y.abs() < 1e-4 {
+                return None;
+            }
+            let steps = (y / 60.0).clamp(-4.0, 4.0);
+            Some(ZOOM_STEP_FACTOR.powf(steps))
+        }
+    }
+}
+
 /// Programa `iced::widget::canvas` responsável por renderizar as anotações sobre a imagem ajustada e capturar o ponteiro.
-/// Armazena: `state` (`&'a EditorState`) | Principais métodos: `fit_rect`, `to_image_point`, `update`, `draw`
+/// Armazena: `state` (`&'a EditorState`) | Principais métodos: `fit_rect`, `to_image_point`, `update`, `mouse_interaction`, `draw`
 struct EditorCanvas<'a> {
     state: &'a EditorState,
 }
 
 impl<'a> EditorCanvas<'a> {
-    /// Calcula o retângulo centralizado onde a área visível (recortada ou integral) cabe mantendo proporção dentro dos limites disponíveis.
+    /// Calcula o retângulo centralizado onde a área visível (recortada ou integral) cabe aplicando o zoom e a panorâmica ativos.
     /// Input: `&self`, `bounds` (`Rectangle`) | Output: `Rectangle` ajustado no canvas
     fn fit_rect(&self, bounds: Rectangle) -> Rectangle {
-        let (_, _, vw, vh, _) = self.state.visible_crop_bounds();
-        let view_w = vw.max(1) as f32;
-        let view_h = vh.max(1) as f32;
-        let pad = 24.0;
-        let avail_w = (bounds.width - pad).max(1.0);
-        let avail_h = (bounds.height - pad).max(1.0);
-        let scale = (avail_w / view_w).min(avail_h / view_h).min(1.0);
-        let draw_w = view_w * scale;
-        let draw_h = view_h * scale;
-        Rectangle {
-            x: (bounds.width - draw_w) * 0.5,
-            y: (bounds.height - draw_h) * 0.5,
-            width: draw_w,
-            height: draw_h,
-        }
+        self.state.viewport_fit_rect(bounds)
     }
 
     /// Converte uma posição do ponteiro no canvas para coordenadas limitadas à área visível no espaço da imagem base.
@@ -1625,21 +1846,62 @@ impl<'a> EditorCanvas<'a> {
 }
 
 impl<'a> canvas::Program<EditorMessage> for EditorCanvas<'a> {
-    type State = bool;
+    type State = CanvasInteractionState;
 
-    /// Captura eventos de clique, arraste e soltura do mouse no canvas convertendo-os em `EditorMessage`.
-    /// Input: `&self`, `is_dragging` (`&mut bool`), `event` (`canvas::Event`), `bounds` (`Rectangle`), `cursor` (`mouse::Cursor`) | Output: `(event::Status, Option<EditorMessage>)`
+    /// Captura eventos de teclado (modificadores/`Ctrl+0/+/-`), rolagem com zoom (`Ctrl+Scroll`), panorâmica e desenho no canvas.
+    /// Input: `&self`, `interaction` (`&mut CanvasInteractionState`), `event` (`canvas::Event`), `bounds` (`Rectangle`), `cursor` (`mouse::Cursor`) | Output: `(event::Status, Option<EditorMessage>)`
     fn update(
         &self,
-        is_dragging: &mut Self::State,
+        interaction: &mut Self::State,
         event: canvas::Event,
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> (event::Status, Option<EditorMessage>) {
+        match &event {
+            canvas::Event::Keyboard(keyboard::Event::ModifiersChanged(mods)) => {
+                interaction.ctrl_pressed = mods.control();
+                interaction.shift_pressed = mods.shift();
+                return (event::Status::Ignored, None);
+            }
+            canvas::Event::Keyboard(keyboard::Event::KeyReleased { modifiers, .. }) => {
+                interaction.ctrl_pressed = modifiers.control();
+                interaction.shift_pressed = modifiers.shift();
+                return (event::Status::Ignored, None);
+            }
+            canvas::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
+                interaction.ctrl_pressed = modifiers.control();
+                interaction.shift_pressed = modifiers.shift();
+                if modifiers.control() {
+                    if let keyboard::Key::Character(c) = key {
+                        match c.as_str() {
+                            "0" => {
+                                return (event::Status::Captured, Some(EditorMessage::ResetZoom));
+                            }
+                            "+" | "=" => {
+                                return (
+                                    event::Status::Captured,
+                                    Some(EditorMessage::ZoomStep(ZOOM_STEP_FACTOR)),
+                                );
+                            }
+                            "-" => {
+                                return (
+                                    event::Status::Captured,
+                                    Some(EditorMessage::ZoomStep(1.0 / ZOOM_STEP_FACTOR)),
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                return (event::Status::Ignored, None);
+            }
+            _ => {}
+        }
+
         let fit = self.fit_rect(bounds);
         let pos = match cursor.position_in(bounds) {
             Some(p) => p,
-            None if *is_dragging => match cursor.position() {
+            None if interaction.is_dragging || interaction.is_panning => match cursor.position() {
                 Some(abs) => IcedPoint::new(
                     (abs.x - bounds.x).clamp(0.0, bounds.width),
                     (abs.y - bounds.y).clamp(0.0, bounds.height),
@@ -1651,8 +1913,64 @@ impl<'a> canvas::Program<EditorMessage> for EditorCanvas<'a> {
         let img_pt = self.to_image_point(fit, pos);
 
         match event {
+            canvas::Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
+                if interaction.ctrl_pressed {
+                    if let Some(factor) = zoom_factor_from_scroll(delta) {
+                        return (
+                            event::Status::Captured,
+                            Some(EditorMessage::ZoomAt {
+                                factor,
+                                anchor: pos,
+                                bounds,
+                            }),
+                        );
+                    }
+                    return (event::Status::Ignored, None);
+                }
+                if self.state.zoom > 1.0 + 1e-4 {
+                    let (raw_dx, raw_dy) = match delta {
+                        mouse::ScrollDelta::Lines { x, y } => (x * 40.0, y * 40.0),
+                        mouse::ScrollDelta::Pixels { x, y } => (x, y),
+                    };
+                    let (dx, dy) = if interaction.shift_pressed && raw_dx.abs() < 1e-4 {
+                        (raw_dy, 0.0)
+                    } else {
+                        (raw_dx, raw_dy)
+                    };
+                    if dx.abs() >= 1e-4 || dy.abs() >= 1e-4 {
+                        return (
+                            event::Status::Captured,
+                            Some(EditorMessage::PanBy { dx, dy, bounds }),
+                        );
+                    }
+                }
+                (event::Status::Ignored, None)
+            }
+            canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Middle))
+                if self.state.zoom > 1.0 + 1e-4 && !interaction.is_dragging =>
+            {
+                interaction.is_panning = true;
+                interaction.last_pan_pos = Some(pos);
+                (event::Status::Captured, None)
+            }
+            canvas::Event::Mouse(mouse::Event::CursorMoved { .. }) if interaction.is_panning => {
+                let msg = interaction.last_pan_pos.map(|prev| EditorMessage::PanBy {
+                    dx: pos.x - prev.x,
+                    dy: pos.y - prev.y,
+                    bounds,
+                });
+                interaction.last_pan_pos = Some(pos);
+                (event::Status::Captured, msg)
+            }
+            canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Middle))
+                if interaction.is_panning =>
+            {
+                interaction.is_panning = false;
+                interaction.last_pan_pos = None;
+                (event::Status::Captured, None)
+            }
             canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
-                *is_dragging = true;
+                interaction.is_dragging = true;
                 (
                     event::Status::Captured,
                     Some(EditorMessage::PointerDown(img_pt)),
@@ -1664,7 +1982,7 @@ impl<'a> canvas::Program<EditorMessage> for EditorCanvas<'a> {
             {
                 (event::Status::Captured, Some(EditorMessage::FinishCurve))
             }
-            canvas::Event::Mouse(mouse::Event::CursorMoved { .. }) if *is_dragging => (
+            canvas::Event::Mouse(mouse::Event::CursorMoved { .. }) if interaction.is_dragging => (
                 event::Status::Captured,
                 Some(EditorMessage::PointerMove(img_pt)),
             ),
@@ -1678,9 +1996,9 @@ impl<'a> canvas::Program<EditorMessage> for EditorCanvas<'a> {
                 )
             }
             canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
-                if *is_dragging =>
+                if interaction.is_dragging =>
             {
-                *is_dragging = false;
+                interaction.is_dragging = false;
                 (
                     event::Status::Captured,
                     Some(EditorMessage::PointerUp(img_pt)),
@@ -1690,8 +2008,23 @@ impl<'a> canvas::Program<EditorMessage> for EditorCanvas<'a> {
         }
     }
 
+    /// Retorna o cursor adequado durante operações de panorâmica ou ferramenta padrão.
+    /// Input: `&self`, `interaction` (`&CanvasInteractionState`), `_bounds` (`Rectangle`), `_cursor` (`mouse::Cursor`) | Output: `mouse::Interaction`
+    fn mouse_interaction(
+        &self,
+        interaction: &Self::State,
+        _bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> mouse::Interaction {
+        if interaction.is_panning {
+            mouse::Interaction::Grabbing
+        } else {
+            mouse::Interaction::default()
+        }
+    }
+
     /// Renderiza no `Frame` as operações confirmadas da cena, o traço/forma em andamento e a área visível recortada.
-    /// Input: `&self`, `_state` (`&bool`), `renderer` (`&iced::Renderer`), `_theme` (`&iced::Theme`), `bounds` (`Rectangle`), `_cursor` (`mouse::Cursor`) | Output: `Vec<Geometry>`
+    /// Input: `&self`, `_state` (`&CanvasInteractionState`), `renderer` (`&iced::Renderer`), `_theme` (`&iced::Theme`), `bounds` (`Rectangle`), `_cursor` (`mouse::Cursor`) | Output: `Vec<Geometry>`
     fn draw(
         &self,
         _state: &Self::State,
@@ -2394,6 +2727,8 @@ fn draw_polyline(
 
 #[cfg(test)]
 mod tests {
+    use iced::widget::canvas::Program;
+
     use super::*;
 
     #[test]
@@ -2577,5 +2912,133 @@ mod tests {
 
         ed.update(EditorMessage::ResetCrop);
         assert_eq!(ed.visible_crop_bounds(), (0, 0, 100, 80, false));
+    }
+
+    #[test]
+    fn editor_ctrl_scroll_zoom_anchors_cursor_pans_clamps_and_resets() {
+        let base_rgba = vec![255u8; 800 * 600 * 4];
+        let mut ed = EditorState::new(base_rgba, 800, 600);
+        let bounds = Rectangle::new(IcedPoint::new(0.0, 0.0), Size::new(424.0, 324.0));
+        let anchor = IcedPoint::new(142.0, 112.0);
+        let cursor_in = mouse::Cursor::Available(anchor);
+
+        let mut interaction = CanvasInteractionState::default();
+
+        // 1. Holding Ctrl outside the canvas still tracks modifier state before scrolling inside.
+        let (st_mod, msg_mod) = EditorCanvas { state: &ed }.update(
+            &mut interaction,
+            canvas::Event::Keyboard(keyboard::Event::ModifiersChanged(keyboard::Modifiers::CTRL)),
+            bounds,
+            mouse::Cursor::Unavailable,
+        );
+        assert_eq!(st_mod, event::Status::Ignored);
+        assert!(msg_mod.is_none());
+        assert!(interaction.ctrl_pressed);
+
+        // 2. Without Ctrl at zoom == 1.0, WheelScrolled is ignored; with Ctrl, emits ZoomAt > 1.0 (in) / < 1.0 (out).
+        interaction.ctrl_pressed = false;
+        let (st_plain, _) = EditorCanvas { state: &ed }.update(
+            &mut interaction,
+            canvas::Event::Mouse(mouse::Event::WheelScrolled {
+                delta: mouse::ScrollDelta::Lines { x: 0.0, y: 1.0 },
+            }),
+            bounds,
+            cursor_in,
+        );
+        assert_eq!(st_plain, event::Status::Ignored);
+
+        interaction.ctrl_pressed = true;
+        // Windows 3-line mouse wheel notch must produce the exact same step factor as Linux 1-line notch.
+        let (st_win, msg_win) = EditorCanvas { state: &ed }.update(
+            &mut interaction,
+            canvas::Event::Mouse(mouse::Event::WheelScrolled {
+                delta: mouse::ScrollDelta::Lines { x: 0.0, y: 3.0 },
+            }),
+            bounds,
+            cursor_in,
+        );
+        assert_eq!(st_win, event::Status::Captured);
+        let win_factor = match msg_win {
+            Some(EditorMessage::ZoomAt { factor, .. }) => factor,
+            other => panic!("expected ZoomAt, got {other:?}"),
+        };
+        assert!((win_factor - ZOOM_STEP_FACTOR).abs() < 1e-4);
+
+        // Zoom in multiple notches so pan range becomes non-zero and verify cursor pixel invariance.
+        let fit_before = ed.viewport_fit_rect(bounds);
+        let img_before = EditorCanvas { state: &ed }.to_image_point(fit_before, anchor);
+        for _ in 0..6 {
+            let (st_in, msg_in) = EditorCanvas { state: &ed }.update(
+                &mut interaction,
+                canvas::Event::Mouse(mouse::Event::WheelScrolled {
+                    delta: mouse::ScrollDelta::Lines { x: 0.0, y: 1.0 },
+                }),
+                bounds,
+                cursor_in,
+            );
+            assert_eq!(st_in, event::Status::Captured);
+            ed.update(msg_in.unwrap());
+        }
+        assert!(ed.zoom > 2.0);
+        let fit_after = ed.viewport_fit_rect(bounds);
+        let img_after = EditorCanvas { state: &ed }.to_image_point(fit_after, anchor);
+        assert!(
+            (img_after.x - img_before.x).abs() < 0.5 && (img_after.y - img_before.y).abs() < 0.5,
+            "cursor anchor drifted: before={img_before:?}, after={img_after:?}"
+        );
+
+        // 3. Scroll down with Ctrl zooms out (< 1.0 factor); without Ctrl while zoomed in pans.
+        let (st_out, msg_out) = EditorCanvas { state: &ed }.update(
+            &mut interaction,
+            canvas::Event::Mouse(mouse::Event::WheelScrolled {
+                delta: mouse::ScrollDelta::Lines { x: 0.0, y: -1.0 },
+            }),
+            bounds,
+            cursor_in,
+        );
+        assert_eq!(st_out, event::Status::Captured);
+        assert!(matches!(
+            msg_out,
+            Some(EditorMessage::ZoomAt { factor, .. }) if factor < 1.0
+        ));
+
+        interaction.ctrl_pressed = false;
+        let (st_pan, msg_pan) = EditorCanvas { state: &ed }.update(
+            &mut interaction,
+            canvas::Event::Mouse(mouse::Event::WheelScrolled {
+                delta: mouse::ScrollDelta::Lines { x: 0.0, y: -1.0 },
+            }),
+            bounds,
+            cursor_in,
+        );
+        assert_eq!(st_pan, event::Status::Captured);
+        assert!(matches!(msg_pan, Some(EditorMessage::PanBy { .. })));
+
+        // 4. Clamping enforces MAX_ZOOM and MIN_ZOOM, and ResetZoom / Crop reset zoom and pan.
+        for _ in 0..40 {
+            ed.update(EditorMessage::ZoomStep(ZOOM_STEP_FACTOR));
+        }
+        assert!((ed.zoom - MAX_ZOOM).abs() < 1e-4);
+
+        for _ in 0..60 {
+            ed.update(EditorMessage::ZoomStep(1.0 / ZOOM_STEP_FACTOR));
+        }
+        assert!((ed.zoom - MIN_ZOOM).abs() < 1e-4);
+        assert_eq!((ed.pan_x, ed.pan_y), (0.0, 0.0));
+
+        ed.update(EditorMessage::ZoomStep(2.0));
+        ed.update(EditorMessage::ResetZoom);
+        assert_eq!((ed.zoom, ed.pan_x, ed.pan_y), (1.0, 0.0, 0.0));
+
+        ed.update(EditorMessage::ZoomAt {
+            factor: 4.0,
+            anchor,
+            bounds,
+        });
+        assert!(ed.zoom > 1.0);
+        ed.update(EditorMessage::SelectTool(EditorTool::Crop));
+        ed.update(EditorMessage::PointerDown(Point::new(100.0, 100.0)));
+        ed.update(EditorMessage::PointerUp(Point::new(300.0, 250.0)));
+        assert_eq!((ed.zoom, ed.pan_x, ed.pan_y), (1.0, 0.0, 0.0));
     }
 }
