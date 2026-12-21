@@ -3,9 +3,10 @@
 //! preferências da Fase 2 (destino de salvamento, nome de arquivo, formato de imagem, qualidade
 //! JPEG, tema, modo privado e temporização) e garantir leitura e gravação atômica em TOML.
 //! Principais itens: `CaptureMode`, `ImageFormat`, `ThemePreference`, `TimingPreference`,
-//! `AppConfig` (com `sanitized` e `export_format`), `DEFAULT_FILE_NAME_PATTERN`,
-//! `VALID_DELAY_SECS`, `is_valid_delay`, `default_notify`, `ConfigError`, `default_config_path`,
-//! `load_or_default` e `save_atomic`.
+//! `AppConfig` (com `sanitized`, `export_format` e `overlay_alpha`),
+//! `ThemePreference::resolve_dark`, `DEFAULT_FILE_NAME_PATTERN`, `DEFAULT_OVERLAY_OPACITY`,
+//! `MAX_OVERLAY_OPACITY`, `VALID_DELAY_SECS`, `is_valid_delay`, `default_notify`, `ConfigError`,
+//! `default_config_path`, `load_or_default` e `save_atomic`.
 //! Última alteração: 2026-12-21
 
 use std::fs;
@@ -24,6 +25,12 @@ pub const DEFAULT_HISTORY_MAX_ITEMS: usize = 50;
 
 /// Padrão inicial do nome de arquivo das capturas salvas.
 pub const DEFAULT_FILE_NAME_PATTERN: &str = "Snip_{date}_{time}";
+
+/// Opacidade padrão (em %) do escurecimento do seletor congelado.
+pub const DEFAULT_OVERLAY_OPACITY: u8 = 38;
+
+/// Opacidade máxima (em %) aceita para o escurecimento do seletor.
+pub const MAX_OVERLAY_OPACITY: u8 = 90;
 
 /// Atrasos aceitos, em segundos.
 pub const VALID_DELAY_SECS: [u8; 4] = [0, 3, 5, 10];
@@ -66,7 +73,7 @@ pub enum ImageFormat {
 }
 
 /// Enumera as preferências de tema visual da interface.
-/// Armazena: variantes `System` (padrão), `Light` e `Dark` | Principais métodos: nenhum (tipo de dados).
+/// Armazena: variantes `System` (padrão), `Light` e `Dark` | Principais métodos: `resolve_dark`.
 /// Serializa em TOML com `rename_all = "kebab-case"` (`system`, `light` e `dark`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
@@ -78,6 +85,20 @@ pub enum ThemePreference {
     Light,
     /// Forçar o tema escuro.
     Dark,
+}
+
+impl ThemePreference {
+    /// Decide se a interface usa tema escuro.
+    /// Input: `self` (a preferência) e `system_dark` (tema detectado no sistema) | Output:
+    /// `true` para escuro; `System` devolve `system_dark`, `Light` devolve `false` e `Dark`
+    /// devolve `true`.
+    pub fn resolve_dark(self, system_dark: bool) -> bool {
+        match self {
+            ThemePreference::System => system_dark,
+            ThemePreference::Light => false,
+            ThemePreference::Dark => true,
+        }
+    }
 }
 
 /// Enumera as preferências de temporização da captura.
@@ -133,12 +154,12 @@ impl From<TimingPreference> for crate::capture::CaptureTiming {
 /// Representa a configuração persistente do usuário armazenada em `config.toml`.
 /// Armazena: `default_mode`, `default_delay_secs`, `auto_copy`, `save_original_to_history`,
 /// `history_max_items`, `after_capture`, `notify`, `save_dir`, `file_name_pattern`,
-/// `image_format`, `jpeg_quality`, `theme`, `private_mode` e `timing` |
-/// Principais métodos: `Default::default`, `sanitized` e `export_format`.
+/// `image_format`, `jpeg_quality`, `theme`, `private_mode`, `timing` e `overlay_opacity` |
+/// Principais métodos: `Default::default`, `sanitized`, `export_format` e `overlay_alpha`.
 ///
-/// Arquivos antigos, escritos antes das chaves `after_capture`, `notify` e das preferências da
-/// Fase 2, continuam carregando com os padrões dos campos ausentes, sem alterar as demais
-/// preferências já gravadas.
+/// Arquivos antigos, escritos antes das chaves `after_capture`, `notify`, das preferências da
+/// Fase 2 e de `overlay_opacity`, continuam carregando com os padrões dos campos ausentes, sem
+/// alterar as demais preferências já gravadas.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -177,6 +198,8 @@ pub struct AppConfig {
     pub private_mode: bool,
     /// Preferência de temporização da captura.
     pub timing: TimingPreference,
+    /// Opacidade do escurecimento do seletor congelado, em porcentagem (`0..=MAX_OVERLAY_OPACITY`).
+    pub overlay_opacity: u8,
 }
 
 /// Valor padrão de `AppConfig::notify`, preservando o comportamento atual de notificar após copiar.
@@ -204,6 +227,7 @@ impl Default for AppConfig {
             theme: ThemePreference::System,
             private_mode: false,
             timing: TimingPreference::Auto,
+            overlay_opacity: DEFAULT_OVERLAY_OPACITY,
         }
     }
 }
@@ -214,7 +238,8 @@ impl AppConfig {
     ///
     /// Regras: atraso inválido vira `0`; `jpeg_quality` é limitada a `1..=100`; um padrão de nome
     /// vazio volta para `DEFAULT_FILE_NAME_PATTERN` (padrões não vazios são mantidos exatamente
-    /// como estão); `save_dir` vazio vira `None`; `history_max_items` nunca muda.
+    /// como estão); `save_dir` vazio vira `None`; `overlay_opacity` é limitada a
+    /// `MAX_OVERLAY_OPACITY`; `history_max_items` nunca muda.
     pub fn sanitized(self) -> AppConfig {
         let mut clean = self;
         if !is_valid_delay(clean.default_delay_secs) {
@@ -231,6 +256,7 @@ impl AppConfig {
         {
             clean.save_dir = None;
         }
+        clean.overlay_opacity = clean.overlay_opacity.min(MAX_OVERLAY_OPACITY);
         clean
     }
 
@@ -238,6 +264,13 @@ impl AppConfig {
     /// Input: `self` (as preferências) | Output: `ExportFormat` com a qualidade já limitada.
     pub fn export_format(&self) -> ExportFormat {
         self.image_format.to_export(self.jpeg_quality)
+    }
+
+    /// Converte a opacidade em alfa (`0.0..=0.9`), já limitada ao teto.
+    /// Input: `&self` (a configuração) | Output: `f32` =
+    /// `min(overlay_opacity, MAX_OVERLAY_OPACITY) / 100`.
+    pub fn overlay_alpha(&self) -> f32 {
+        f32::from(self.overlay_opacity.min(MAX_OVERLAY_OPACITY)) / 100.0
     }
 }
 
@@ -407,6 +440,7 @@ mod tests {
             theme: ThemePreference::Dark,
             private_mode: true,
             timing: TimingPreference::Live,
+            overlay_opacity: 42,
         };
 
         save_atomic_to(&cfg, &path).unwrap();
@@ -423,6 +457,7 @@ mod tests {
         assert!(written.contains("theme = \"dark\""));
         assert!(written.contains("private_mode = true"));
         assert!(written.contains("timing = \"live\""));
+        assert!(written.contains("overlay_opacity = 42"));
     }
 
     #[test]
@@ -485,6 +520,7 @@ mod tests {
             theme: ThemePreference::Light,
             private_mode: true,
             timing: TimingPreference::Frozen,
+            overlay_opacity: 120,
         };
         let clean = cfg.sanitized();
 
@@ -502,6 +538,7 @@ mod tests {
         assert_eq!(clean.theme, ThemePreference::Light);
         assert!(clean.private_mode);
         assert_eq!(clean.timing, TimingPreference::Frozen);
+        assert_eq!(clean.overlay_opacity, MAX_OVERLAY_OPACITY);
         assert_eq!(clean.clone().sanitized(), clean);
     }
 
