@@ -2544,6 +2544,9 @@ def build_editor(app, base_png_bytes: bytes, img_w: int, img_h: int, initial_dar
         if ctrl and keyval in (Gdk.KEY_s, Gdk.KEY_S):
             trigger_host_cmd({"cmd": "save"})
             return True
+        if ctrl and keyval in (Gdk.KEY_o, Gdk.KEY_O):
+            trigger_host_cmd({"cmd": "open"})
+            return True
         if ctrl and keyval in (Gdk.KEY_0, Gdk.KEY_KP_0):
             reset_zoom()
             return True
@@ -2563,6 +2566,18 @@ def build_editor(app, base_png_bytes: bytes, img_w: int, img_h: int, initial_dar
 
     key_ctrl.connect("key-pressed", on_key_pressed)
     win.add_controller(key_ctrl)
+
+    drop_target = Gtk.DropTarget.new(Gio.File, Gdk.DragAction.COPY)
+
+    def on_drop(_target, value, _x, _y):
+        path = value.get_path() if value is not None else None
+        if not path:
+            return False
+        trigger_host_cmd({"cmd": "open_path", "path": path})
+        return True
+
+    drop_target.connect("drop", on_drop)
+    win.add_controller(drop_target)
 
     def on_close_request(_win):
         send_close_once()

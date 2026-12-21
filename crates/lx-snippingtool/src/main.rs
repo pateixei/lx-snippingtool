@@ -1035,6 +1035,13 @@ impl AppCore {
                         self.open_history_window()
                     }
                     native_ui::NativeEditorEvent::OpenSettings => self.open_settings_process(),
+                    native_ui::NativeEditorEvent::OpenFile => Task::perform(
+                        image_sources::pick_image_file(),
+                        AppMessage::EditorFilePicked,
+                    ),
+                    native_ui::NativeEditorEvent::OpenPath(path) => {
+                        self.open_file_in_new_editor(path)
+                    }
                     native_ui::NativeEditorEvent::Closed => {
                         rearm = false;
                         self.close_native_editor();

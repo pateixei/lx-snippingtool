@@ -1,5 +1,5 @@
 //! Módulo: `native_ui`
-//! Objetivos: Fornecer janelas nativas GTK4 / Libadwaita no Linux (`RecordingDone`, `RecordingBar`, `RecordingToast`, `DelayPill`, `Error`, `History` e `Editor` via stream em memória) e stubs/detecção de tema nativo para Windows 11 (`AppsUseLightTheme`).
+//! Objetivos: Fornecer janelas nativas GTK4 / Libadwaita no Linux (`RecordingDone`, `RecordingBar`, `RecordingToast`, `DelayPill`, `Error`, `History` e `Editor` via stream em memória, incluindo os comandos `open` e `open_path`) e stubs/detecção de tema nativo para Windows 11 (`AppsUseLightTheme`).
 //! Principais itens: `NativeDoneEvent`, `NativeBarEvent`, `NativeHistoryEvent`, `NativeEditorEvent`, `NativeDoneHandle`, `NativeBarHandle`, `NativeDelayHandle`, `NativeHistoryHandle`, `NativeEditorHandle`, `should_use_native_gtk`, `should_use_native_gtk_editor`, `detect_system_dark_theme`, `spawn_recording_done`, `spawn_recording_bar`, `run_recording_toast`, `spawn_delay_dialog`, `run_error_dialog`, `spawn_history_window` e `spawn_editor_window`.
 //! Última alteração: 2026-12-21
 
@@ -54,7 +54,7 @@ pub enum NativeHistoryEvent {
 }
 
 /// Eventos de desenho e ações emitidos pela janela nativa GTK4 do editor de anotações.
-/// Armazena: variantes `PushOp`, `Erase`, `SetCrop`, `Undo`, `Redo`, `Copy`, `Save`, `NewCapture`, `OpenHistory`, `OpenSettings` e `Closed` | Principais métodos: nenhum (enumeração de eventos)
+/// Armazena: variantes `PushOp`, `Erase`, `SetCrop`, `Undo`, `Redo`, `Copy`, `Save`, `NewCapture`, `OpenHistory`, `OpenSettings`, `OpenFile`, `OpenPath` e `Closed` | Principais métodos: nenhum (enumeração de eventos)
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq)]
 pub enum NativeEditorEvent {
@@ -85,6 +85,10 @@ pub enum NativeEditorEvent {
     OpenHistory,
     /// Abre os Ajustes em outro processo, mantendo o editor aberto.
     OpenSettings,
+    /// `Ctrl+O` no editor: escolher um arquivo e abri-lo em outro processo.
+    OpenFile,
+    /// Arquivo solto no editor: abri-lo em outro processo.
+    OpenPath(PathBuf),
     /// Usuário fechou a janela do editor.
     Closed,
 }
@@ -122,7 +126,7 @@ mod linux_native {
     }
 
     /// Representa o formato JSON recebido via `stdout` da janela nativa do editor.
-    /// Armazena: variantes `PushOp`, `Erase`, `SetCrop`, `ResetCrop`, `Undo`, `Redo`, `Copy`, `Save`, `New`, `History`, `Settings` e `Close` | Principais métodos: nenhum (desserialização interna)
+    /// Armazena: variantes `PushOp`, `Erase`, `SetCrop`, `ResetCrop`, `Undo`, `Redo`, `Copy`, `Save`, `New`, `History`, `Settings`, `Open`, `OpenPath` e `Close` | Principais métodos: nenhum (desserialização interna)
     #[derive(Deserialize)]
     #[serde(tag = "cmd", rename_all = "snake_case")]
     enum NativeEditorWire {
@@ -146,6 +150,10 @@ mod linux_native {
         New,
         History,
         Settings,
+        Open,
+        OpenPath {
+            path: PathBuf,
+        },
         Close,
     }
 
@@ -461,6 +469,8 @@ mod linux_native {
             NativeEditorWire::New => NativeEditorEvent::NewCapture,
             NativeEditorWire::History => NativeEditorEvent::OpenHistory,
             NativeEditorWire::Settings => NativeEditorEvent::OpenSettings,
+            NativeEditorWire::Open => NativeEditorEvent::OpenFile,
+            NativeEditorWire::OpenPath { path } => NativeEditorEvent::OpenPath(path),
             NativeEditorWire::Close => NativeEditorEvent::Closed,
         })
     }
@@ -1382,3 +1392,7 @@ assert surf.get_width() == 4 and surf.get_height() == 4
 #[cfg(all(test, target_os = "linux"))]
 #[path = "tests/native_settings_acceptance.rs"]
 mod native_settings_acceptance;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "tests/native_open_acceptance.rs"]
+mod native_open_acceptance;
