@@ -1,7 +1,7 @@
 //! Módulo: `main`
 //! Objetivos: Ponto de entrada do binário `lx-snippingtool`, incluindo a abertura direta dos Ajustes (`--settings`),
 //! gerenciando parsing de CLI, trava de instância única, despacho entre runners (`iced::daemon` no X11/GNOME/Windows e `iced_layershell` no KDE/wlroots), integração opcional com GTK4/Libadwaita no Linux, bandeja/atalho global (`--tray`), abertura de pasta salva execução dos efeitos do coordenador de captura congelada e manutenção de clipboard/notificação pós-saída.
-//! Principais itens: o módulo `cli` (argumentos de linha de comando), `delivery_plan`, `editor_from_reader`, `resolve_live`, `FrozenFrame`, `try_capture_lock`, `spawn_capture`, `AppPhase`, `AppMessage`, `AppCore`, `IcedApp`, `LayerShellApp` (Linux), `open_saved_folder` e `main`
+//! Principais itens: o módulo `cli` (argumentos de linha de comando), `delivery_plan`, `editor_from_reader`, `resolve_live`, `FrozenFrame`, `try_capture_lock`, `spawn_capture`, `AppPhase`, `AppMessage`, `AppCore`, `IcedApp`, `LayerShellApp` (Linux), `open_settings_process`, `open_saved_folder` e `main`
 //! Última alteração: 2026-12-21
 
 #![cfg_attr(
@@ -66,7 +66,7 @@ use lx_snip_core::delivery::{resolve, AfterCapture, DeliveryPlan, DeliveryReques
 use lx_snip_core::export::{encode_rgba, render_and_export, ExportFormat};
 use lx_snip_core::flow::{CaptureCoordinator, CaptureEffect, CaptureEvent, CaptureRequest};
 use lx_snip_core::home::{recent_items, MAX_RECENTS};
-use lx_snip_core::launch::{plan_launch, LaunchIntent};
+use lx_snip_core::launch::{plan_launch, settings_command_args, LaunchIntent};
 use lx_snip_core::platform::{CaptureBackend, CapturedImage, OutputGeometry, WindowBounds};
 use lx_snip_core::scene::Point;
 use lx_snip_core::settings::{resolve_launch, EntryDefaults, LaunchOverrides};
@@ -816,13 +816,14 @@ impl AppCore {
                     }
                     Some(EditorAction::NewCapture) => self.new_capture(),
                     Some(EditorAction::OpenHistory) => self.open_history_window(),
+                    Some(EditorAction::OpenSettings) => self.open_settings_process(),
                     Some(EditorAction::RunSaveAs {
                         base_rgba,
                         width,
                         height,
                         scene,
                     }) => {
-                        let config = self.config.clone();
+                        let config = self.config_for_save();
                         Task::perform(
                             async move {
                                 let res = save_dialog::save_with_preferences(
@@ -947,7 +948,7 @@ impl AppCore {
                         let width = editor.width;
                         let height = editor.height;
                         let scene = editor.scene.clone();
-                        let config = self.config.clone();
+                        let config = self.config_for_save();
                         Task::perform(
                             async move {
                                 let res = save_dialog::save_with_preferences(
@@ -971,6 +972,7 @@ impl AppCore {
                         rearm = false;
                         self.open_history_window()
                     }
+                    native_ui::NativeEditorEvent::OpenSettings => self.open_settings_process(),
                     native_ui::NativeEditorEvent::Closed => {
                         rearm = false;
                         self.close_native_editor();
@@ -1866,6 +1868,36 @@ impl AppCore {
         });
         self.windows.insert(id, WindowInfo::History);
         Task::batch([close_old, open_task.discard()])
+    }
+
+    /// Abre os Ajustes em outro processo deste executável, sem fechar o editor atual.
+    /// Input: `&mut self` | Output: `Task::none()`; se o processo filho não puder ser criado, o
+    /// erro vai para o log e para a barra de status do editor (Iced e GTK).
+    fn open_settings_process(&mut self) -> Task<AppMessage> {
+        if let Err(err) = spawn_capture(&settings_command_args(self.private)) {
+            warn!(error = %err, "não foi possível abrir os Ajustes");
+            if let AppPhase::Editor(editor) = &mut self.phase {
+                editor.status_text = Some(format!("Não foi possível abrir os Ajustes: {err}"));
+                if let Some(handle) = &self.native_editor {
+                    handle.sync_scene(&editor.scene, editor.status_text.as_deref());
+                }
+            }
+        }
+        Task::none()
+    }
+
+    /// Relê `config.toml` antes de salvar, para que Ajustes gravados em outra janela valham já.
+    /// Input: `&mut self` | Output: a configuração saneada e relida (guardada em `self.config`), ou
+    /// a configuração já carregada quando a leitura falha (com aviso no log).
+    fn config_for_save(&mut self) -> AppConfig {
+        match load_or_default() {
+            Ok(fresh) => self.config = fresh.sanitized(),
+            Err(err) => warn!(
+                error = %err,
+                "config.toml ilegível; salvando com as preferências carregadas"
+            ),
+        }
+        self.config.clone()
     }
 
     /// Abre a janela Iced da tela inicial com a fase já em `AppPhase::Home`.
@@ -3401,8 +3433,8 @@ fn install_windows_shortcut() -> Result<(), String> {
     Ok(())
 }
 
-/// Inicia uma captura em outro processo deste mesmo executável.
-/// Input: `args` com os argumentos de `capture_command_args` | Output: `Ok(())` quando o processo
+/// Inicia outro processo deste mesmo executável (captura disparada pela tela inicial ou Ajustes abertos pelo editor).
+/// Input: `args` com os argumentos de `capture_command_args` ou `settings_command_args` | Output: `Ok(())` quando o processo
 /// filho foi criado, ou a mensagem do erro.
 ///
 /// O `Child` é descartado de propósito: o filho continua depois de este processo sair, e a
@@ -3910,3 +3942,7 @@ mod tests {
         assert!(cli.editor.is_none());
     }
 }
+
+#[cfg(test)]
+#[path = "tests/editor_settings_acceptance.rs"]
+mod editor_settings_acceptance;
