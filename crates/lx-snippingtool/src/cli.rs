@@ -205,6 +205,7 @@ impl Cli {
             history: self.history,
             editor: self.editor.clone(),
             settings: self.settings,
+            open_file: None,
         }
     }
 }
