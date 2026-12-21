@@ -2,7 +2,7 @@
 //! Objetivos: Seleção retangular experimental, com barra de ferramentas (`live_bar`), sobre o desktop ao vivo no GNOME Wayland (`--timing live`), em superfície Wayland nativa (`xdg-shell`, ARGB8888), aceitando apenas um quadro do `ScreenCast` comprovadamente sem o seletor; `--prototype-live` imprime a medição. A captura padrão continua congelada.
 //! Principais itens: `capture`, `run`, `App`, `Handoff`, `LiveOutcome`, `Shared`, `Report`, `contamination`, `unchanged_fraction`, `blackened_fraction`, `locate_marker`, `surface_viewport`, `selection_pixels`, `draw_outline`, `draw_label`
 //! Observação: usa janela maximizada porque o GNOME pinta preto atrás de janelas em tela cheia.
-//! Última alteração: 2026-12-20
+//! Última alteração: 2026-12-21
 
 use std::fs::{self, File};
 use std::os::fd::{AsFd, OwnedFd};
@@ -32,6 +32,7 @@ use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_ba
 
 use crate::capture_wayland::{
     extract_and_convert_spa_frame, open_screencast_session_with_options, screen_format_pod,
+    WaylandSourceBinding,
 };
 use crate::capture_x11::create_anonymous_shm_file;
 use crate::live_bar::{BarAction, LiveBar, ToolMode};
@@ -454,6 +455,8 @@ pub enum Handoff {
         with_system_audio: bool,
         /// Grava o microfone.
         with_mic: bool,
+        /// Vínculo da fonte do portal, exigido para gravar uma região.
+        binding: Option<WaylandSourceBinding>,
     },
 }
 
@@ -1086,6 +1089,7 @@ fn select_and_measure(
             },
             with_system_audio: bar.is_some_and(|b| b.audio),
             with_mic: bar.is_some_and(|b| b.mic),
+            binding: None,
         }))
     } else if full && delay_secs > 0 {
         Some(Some(Handoff::Delayed {
@@ -1165,6 +1169,7 @@ fn select_and_measure(
                 },
                 with_system_audio: bar.is_some_and(|b| b.audio),
                 with_mic: bar.is_some_and(|b| b.mic),
+                binding: None,
             }),
             cancelled: false,
         });
@@ -1358,7 +1363,33 @@ fn session_cycle(quick: bool) -> Result<Report, String> {
         }
     });
 
-    let result = select_and_measure(&shared, settle, quick);
+    let mut result = select_and_measure(&shared, settle, quick);
+    // A gravação de região precisa saber de qual fonte do portal vieram as coordenadas.
+    if let Ok(Report {
+        handoff:
+            Some(Handoff::Record {
+                target:
+                    RecordingTarget::Region {
+                        full_width,
+                        full_height,
+                        ..
+                    },
+                binding,
+                ..
+            }),
+        ..
+    }) = result.as_mut()
+    {
+        *binding = Some(WaylandSourceBinding {
+            source_type: session.source_type,
+            stream_id: session.stream_id.clone(),
+            mapping_id: session.mapping_id.clone(),
+            position: session.position,
+            logical_size: session.logical_size,
+            pixel_width: *full_width,
+            pixel_height: *full_height,
+        });
+    }
     lock(&shared).quit = true;
     let _ = worker.join();
     runtime.block_on(session.close());

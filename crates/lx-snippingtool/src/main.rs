@@ -1,7 +1,7 @@
 //! Módulo: `main`
 //! Objetivos: Ponto de entrada do binário `lx-snippingtool`, gerenciando parsing de CLI, trava de instância única, despacho entre runners (`iced::daemon` no X11/GNOME/Windows e `iced_layershell` no KDE/wlroots), integração opcional com GTK4/Libadwaita no Linux, bandeja/atalho global (`--tray`), abertura de pasta salva execução dos efeitos do coordenador de captura congelada e manutenção de clipboard/notificação pós-saída.
 //! Principais itens: `Cli`, `CliTiming`, `CliAfter`, `delivery_plan`, `editor_from_reader`, `resolve_live`, `FrozenFrame`, `try_capture_lock`, `AppPhase`, `AppMessage`, `AppCore`, `IcedApp`, `LayerShellApp` (Linux), `open_saved_folder` e `main`
-//! Última alteração: 2026-12-20
+//! Última alteração: 2026-12-21
 
 #![cfg_attr(
     all(target_os = "windows", not(debug_assertions)),
@@ -463,7 +463,12 @@ struct LiveBoot {
     delay_secs: u8,
     mode: CaptureMode,
     selection: Option<Selection>,
-    record: Option<(recorder::RecordingTarget, bool, bool)>,
+    record: Option<(
+        recorder::RecordingTarget,
+        bool,
+        bool,
+        Option<WaylandSourceBinding>,
+    )>,
 }
 
 /// Quadro congelado e o que o seletor precisa saber sobre a fonte.
@@ -651,7 +656,8 @@ impl AppCore {
             return self.handle_captured_rgba(image.rgba, image.width, image.height);
         }
         if let Some(boot) = self.live_boot.take() {
-            if let Some((target, with_system_audio, with_mic)) = boot.record {
+            if let Some((target, with_system_audio, with_mic, binding)) = boot.record {
+                self.wayland_binding = binding;
                 return self.start_recording(target, with_system_audio, with_mic);
             }
             self.mode = boot.mode;
@@ -3521,11 +3527,12 @@ fn main() {
                         target,
                         with_system_audio,
                         with_mic,
+                        binding,
                     } => LiveBoot {
                         delay_secs: 0,
                         mode,
                         selection: None,
-                        record: Some((target, with_system_audio, with_mic)),
+                        record: Some((target, with_system_audio, with_mic, binding)),
                     },
                 });
             }
