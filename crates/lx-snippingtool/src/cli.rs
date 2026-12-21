@@ -193,6 +193,7 @@ impl Cli {
             home: self.home,
             history: self.history,
             editor: self.editor.clone(),
+            settings: false,
         }
     }
 }

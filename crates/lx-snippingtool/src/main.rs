@@ -3626,6 +3626,10 @@ fn main() {
                 recents,
             )))
         }
+        LaunchIntent::Settings => {
+            eprintln!("--settings: os Ajustes diretos ainda não estão disponíveis nesta versão");
+            std::process::exit(2);
+        }
         LaunchIntent::Capture { .. } => AppPhase::Capturing,
     };
 

@@ -1,10 +1,12 @@
 //! Módulo: `launch`
 //! Objetivos: Traduzir, sem qualquer E/S nem dependência de `clap`, as flags da linha de comando já
 //! convertidas em valores do núcleo na intenção de lançamento do app (tela inicial, histórico,
-//! editor ou captura), validando os conflitos de `--home`, o atraso da captura e montando os
-//! argumentos da captura disparada pela tela inicial em outro processo.
+//! editor, captura ou abertura direta dos Ajustes (`--settings`), validando os conflitos de
+//! `--home` e `--settings`, o atraso da captura e montando os argumentos da captura disparada pela
+//! tela inicial e os argumentos do processo filho que abre os Ajustes em outro processo.
 //! Principais itens: `LaunchArgs`, `LaunchIntent`, `LaunchPlan`, `LaunchError`, `CaptureCommand`,
-//! `plan_launch`, `parse_delay_arg`, `mode_cli_name` e `capture_command_args`.
+//! `plan_launch`, `parse_delay_arg`, `mode_cli_name`, `capture_command_args` e
+//! `settings_command_args`.
 //! Última alteração: 2026-12-21
 
 use std::path::PathBuf;
@@ -17,7 +19,7 @@ use crate::settings::{EntryDefaults, LaunchOverrides};
 
 /// Reunir as flags da linha de comando já convertidas para os tipos do núcleo.
 /// Armazena: `mode`, `delay_secs`, `timing`, `after`, `quick`, `private`, `home`, `history` e
-/// `editor` | Principais métodos: `Default::default` (nenhuma flag ativa).
+/// `editor` e `settings` | Principais métodos: `Default::default` (nenhuma flag ativa).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LaunchArgs {
     /// Modo de captura pedido pela linha de comando.
@@ -38,15 +40,19 @@ pub struct LaunchArgs {
     pub history: bool,
     /// Indica o arquivo a abrir no editor (`"-"` representa a entrada padrão).
     pub editor: Option<PathBuf>,
+    /// Indica a abertura direta dos Ajustes (tela inicial com o painel de preferências aberto).
+    pub settings: bool,
 }
 
 /// Enumera a ação única que o app executa ao ser lançado.
-/// Armazena: variantes `Home`, `History`, `Editor` e `Capture` |
+/// Armazena: variantes `Home`, `Settings`, `History`, `Editor` e `Capture` |
 /// Principais métodos: nenhum (tipo de dados).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LaunchIntent {
     /// Abrir a tela inicial do aplicativo.
     Home,
+    /// Abrir a tela inicial já com o painel de Ajustes aberto.
+    Settings,
     /// Abrir o histórico local de capturas.
     History,
     /// Abrir o editor de anotações no arquivo indicado.
@@ -71,7 +77,8 @@ pub struct LaunchPlan {
 }
 
 /// Enumera as falhas possíveis ao planejar um lançamento a partir das flags da linha de comando.
-/// Armazena: variantes `HomeConflict` e `InvalidDelay` | Principais métodos: `Display`, `Error`.
+/// Armazena: variantes `HomeConflict`, `InvalidDelay` e `SettingsConflict` |
+/// Principais métodos: `Display`, `Error`.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum LaunchError {
     /// `--home` combinado com uma flag incompatível; guarda o nome da flag (ex.: "--mode").
@@ -80,6 +87,9 @@ pub enum LaunchError {
     /// Atraso fora de 0, 3, 5 ou 10.
     #[error("invalid delay: {0} (use 0, 3, 5 or 10)")]
     InvalidDelay(u8),
+    /// `--settings` sem `--home` combinado com uma flag incompatível; guarda o nome da flag.
+    #[error("--settings cannot be combined with {0}")]
+    SettingsConflict(&'static str),
 }
 
 /// Captura disparada pela tela inicial em outro processo, descrita só por dados.
@@ -96,24 +106,34 @@ pub struct CaptureCommand {
 
 /// Planeja o lançamento a partir das flags da linha de comando.
 /// Input: `args` com as flags já convertidas | Output: `LaunchPlan` com a intenção escolhida e o
-/// override de privacidade, ou `LaunchError` quando `--home` conflita ou o atraso é inválido.
+/// override de privacidade, ou `LaunchError` quando `--home`/`--settings` conflita ou o atraso é
+/// inválido.
 ///
 /// Regras aplicadas, em ordem:
 /// 1. `private_override` é `Some(true)` com `--private` e `None` sem a flag, para qualquer intenção.
-/// 2. Com `--home`, o primeiro conflito encontrado (nesta ordem: `--editor`, `--history`, `--mode`,
-///    `--quick`, `--after`, `--timing` e `--delay`) devolve `HomeConflict`; sem conflito, a intenção
-///    é `Home`, e `--private` não conflita.
+/// 2. Com `--home` e/ou `--settings`, o primeiro conflito encontrado (nesta ordem: `--editor`,
+///    `--history`, `--mode`, `--quick`, `--after`, `--timing` e `--delay`) devolve `HomeConflict`
+///    (se `--home` estiver presente) ou `SettingsConflict` (só `--settings`); sem conflito, a
+///    intenção é `Settings` quando `--settings` está presente e `Home` caso contrário. `--private`
+///    e `--tray` não conflitam.
 /// 3. Com `--editor`, a intenção é `Editor`, vencendo o histórico e ignorando as flags de captura.
 /// 4. Sem editor, com `--history` a intenção é `History` e o atraso não é validado.
 /// 5. Caso contrário a intenção é `Capture`: o atraso precisa ser válido e o ponto de entrada
 ///    (`Quick` ou `Window`) não define modo, atraso, temporização nem destino.
 pub fn plan_launch(args: &LaunchArgs) -> Result<LaunchPlan, LaunchError> {
     let private_override = if args.private { Some(true) } else { None };
-    let intent = if args.home {
-        let conflict = home_conflict(args);
-        match conflict {
-            Some(flag) => return Err(LaunchError::HomeConflict(flag)),
-            None => LaunchIntent::Home,
+    let intent = if args.home || args.settings {
+        if let Some(flag) = home_conflict(args) {
+            return Err(if args.home {
+                LaunchError::HomeConflict(flag)
+            } else {
+                LaunchError::SettingsConflict(flag)
+            });
+        }
+        if args.settings {
+            LaunchIntent::Settings
+        } else {
+            LaunchIntent::Home
         }
     } else if let Some(editor) = &args.editor {
         LaunchIntent::Editor(editor.clone())
@@ -155,10 +175,11 @@ fn validate_capture_delay(delay_secs: Option<u8>) -> Result<(), LaunchError> {
     }
 }
 
-/// Procurar a primeira flag incompatível com a tela inicial.
-/// Input: `args` com `home` ligado e as demais flags | Output: o nome da primeira flag em conflito
-/// (`"--editor"`, `"--history"`, `"--mode"`, `"--quick"`, `"--after"`, `"--timing"` ou `"--delay"`)
-/// ou `None` quando `--home` pode ser combinado com o resto.
+/// Procurar a primeira flag incompatível com a tela inicial ou com os Ajustes.
+/// Input: `args` com `home` ou `settings` ligado e as demais flags | Output: o nome da primeira
+/// flag em conflito (`"--editor"`, `"--history"`, `"--mode"`, `"--quick"`, `"--after"`,
+/// `"--timing"` ou `"--delay"`) ou `None` quando `--home`/`--settings` pode ser combinado com o
+/// resto.
 fn home_conflict(args: &LaunchArgs) -> Option<&'static str> {
     if args.editor.is_some() {
         Some("--editor")
@@ -220,6 +241,18 @@ pub fn capture_command_args(cmd: &CaptureCommand) -> Vec<String> {
         args.push(cmd.delay_secs.to_string());
     }
     if cmd.private {
+        args.push("--private".to_string());
+    }
+    args
+}
+
+/// Montar os argumentos do processo filho que abre os Ajustes a partir do editor.
+/// Input: `private` com o modo privado efetivo do processo atual | Output: `["--home",
+/// "--settings"]`, seguido de `"--private"` quando `private` é `true`; nunca inclui flags de
+/// captura, editor ou histórico.
+pub fn settings_command_args(private: bool) -> Vec<String> {
+    let mut args = vec!["--home".to_string(), "--settings".to_string()];
+    if private {
         args.push("--private".to_string());
     }
     args
