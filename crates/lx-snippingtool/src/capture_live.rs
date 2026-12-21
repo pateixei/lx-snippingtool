@@ -1316,10 +1316,26 @@ fn select_and_measure(
     })
 }
 
+/// Runtime do seletor ao vivo, mantido pelo processo inteiro: a conexão D-Bus que o `ashpd` guarda
+/// em cache lê as respostas nele e ficaria sem leitor se um runtime local fosse descartado.
+/// Input: nenhum | Output: runtime compartilhado ou erro de criação.
+fn live_runtime() -> Result<&'static tokio::runtime::Runtime, String> {
+    static RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+    if let Some(runtime) = RUNTIME.get() {
+        return Ok(runtime);
+    }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    Ok(RUNTIME.get_or_init(|| runtime))
+}
+
 /// Autoriza a fonte, mantém o stream durante a seleção e encerra a sessão ao terminar.
 /// Input: `quick` (uso pelo app: retorna no primeiro quadro limpo) | Output: `Report` ou erro.
 fn session_cycle(quick: bool) -> Result<Report, String> {
-    let runtime = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
+    let runtime = live_runtime()?;
     let session = runtime
         .block_on(open_screencast_session_with_options(
             SourceType::Monitor,

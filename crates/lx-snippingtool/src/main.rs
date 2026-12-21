@@ -2206,7 +2206,8 @@ impl AppCore {
         if wait.is_zero() {
             return start_capture_task(mode, is_wayland, attempt);
         }
-        Task::perform(tokio::time::sleep(wait), |()| ())
+        // O temporizador nasce dentro do futuro, já no contexto do `tokio`.
+        Task::perform(async move { tokio::time::sleep(wait).await }, |()| ())
             .then(move |()| start_capture_task(mode, is_wayland, attempt))
     }
 
@@ -3059,8 +3060,11 @@ fn start_capture_task(mode: CaptureMode, is_wayland: bool, attempt: AttemptId) -
                         .map(|img| (img, backend.supports_window_mode(), Vec::new(), None))
                         .map_err(|e| e.to_string())
                 } else {
-                    capture_desktop_with_binding()
+                    // Sem limite, um portal mudo deixaria o processo preso ao bloqueio para sempre.
+                    tokio::time::timeout(Duration::from_secs(90), capture_desktop_with_binding())
                         .await
+                        .map_err(|_| "o portal de captura não respondeu".to_string())
+                        .and_then(|res| res.map_err(|e| e.to_string()))
                         .map(|(img, binding)| {
                             (
                                 img,
