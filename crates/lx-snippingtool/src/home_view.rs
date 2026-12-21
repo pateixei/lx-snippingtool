@@ -3,7 +3,8 @@
 //! transformando cliques em mensagens, traduzindo as intenções do núcleo (`HomeState`) em efeitos de
 //! E/S para o `AppCore` e exibindo o rascunho de preferências com prévia do nome de arquivo, sem
 //! repetir no binário a lógica que já vive em `lx_snip_core::home` e `lx_snip_core::prefs_form`.
-//! Principais itens: `HomeScreen`, `HomeViewMessage`, `HomeEffect` e a opção privada `Choice`.
+//! Principais itens: `HomeScreen` (incluindo `HomeScreen::with_settings_open`), `HomeViewMessage`,
+//! `HomeEffect` e a opção privada `Choice`.
 //! Última alteração: 2026-12-21
 
 use std::path::PathBuf;
@@ -93,7 +94,7 @@ pub enum HomeEffect {
 
 /// Tela inicial com o painel de Ajustes opcional, na mesma janela.
 /// Armazena: `home`, `settings` (algum = painel aberto), `status`, `settings_status`, `preview` e
-/// `config` | Principais métodos: `new`, `update` e `view`.
+/// `config` | Principais métodos: `new`, `with_settings_open`, `update` e `view`.
 #[derive(Debug, Clone)]
 pub struct HomeScreen {
     /// Estado puro da tela inicial (modo, atraso, privacidade e recentes).
@@ -130,6 +131,14 @@ impl HomeScreen {
             preview: Ok(String::new()),
             config: config.clone(),
         }
+    }
+
+    /// Abre o painel de Ajustes logo na criação, como se o botão "Ajustes" tivesse sido acionado.
+    /// Input: `self` recém-criado e `stamp` com a data e hora locais | Output: `HomeScreen` com o
+    /// rascunho das preferências atuais, sem mensagens e com a prévia do nome de arquivo.
+    pub fn with_settings_open(mut self, stamp: &Stamp) -> Self {
+        let _ = self.update_home(HomeMessage::OpenSettings, stamp);
+        self
     }
 
     /// Processa uma mensagem da interface e devolve o efeito de E/S pedido, se houver.
@@ -751,3 +760,7 @@ mod tests {
         assert!(screen.preview.is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "tests/home_settings_acceptance.rs"]
+mod home_settings_acceptance;

@@ -1,5 +1,6 @@
 //! Módulo: `main`
-//! Objetivos: Ponto de entrada do binário `lx-snippingtool`, gerenciando parsing de CLI, trava de instância única, despacho entre runners (`iced::daemon` no X11/GNOME/Windows e `iced_layershell` no KDE/wlroots), integração opcional com GTK4/Libadwaita no Linux, bandeja/atalho global (`--tray`), abertura de pasta salva execução dos efeitos do coordenador de captura congelada e manutenção de clipboard/notificação pós-saída.
+//! Objetivos: Ponto de entrada do binário `lx-snippingtool`, incluindo a abertura direta dos Ajustes (`--settings`),
+//! gerenciando parsing de CLI, trava de instância única, despacho entre runners (`iced::daemon` no X11/GNOME/Windows e `iced_layershell` no KDE/wlroots), integração opcional com GTK4/Libadwaita no Linux, bandeja/atalho global (`--tray`), abertura de pasta salva execução dos efeitos do coordenador de captura congelada e manutenção de clipboard/notificação pós-saída.
 //! Principais itens: o módulo `cli` (argumentos de linha de comando), `delivery_plan`, `editor_from_reader`, `resolve_live`, `FrozenFrame`, `try_capture_lock`, `spawn_capture`, `AppPhase`, `AppMessage`, `AppCore`, `IcedApp`, `LayerShellApp` (Linux), `open_saved_folder` e `main`
 //! Última alteração: 2026-12-21
 
@@ -3627,8 +3628,12 @@ fn main() {
             )))
         }
         LaunchIntent::Settings => {
-            eprintln!("--settings: os Ajustes diretos ainda não estão disponíveis nesta versão");
-            std::process::exit(2);
+            let entries = store.list().unwrap_or_default();
+            let recents = recent_items(&entries, std::time::SystemTime::now(), MAX_RECENTS);
+            AppPhase::Home(Box::new(
+                HomeScreen::new(&config, launch_plan.private_override, recents)
+                    .with_settings_open(&home_stamp()),
+            ))
         }
         LaunchIntent::Capture { .. } => AppPhase::Capturing,
     };

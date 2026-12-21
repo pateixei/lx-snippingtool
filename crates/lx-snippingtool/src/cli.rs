@@ -1,7 +1,8 @@
 //! Módulo: `cli`
 //! Objetivos: Definir os argumentos de linha de comando do binário `lx-snippingtool` com `clap`,
 //! validar os conflitos entre as flags e converter cada pedido na linha de comando no contrato puro
-//! do núcleo (`LaunchArgs`), sem qualquer E/S nem decisão de interface.
+//! do núcleo (`LaunchArgs`), sem qualquer E/S nem decisão de interface. O objetivo inclui a
+//! abertura direta dos Ajustes por `--settings`.
 //! Principais itens: `Cli`, `CliMode`, `CliAfter`, `CliTiming`, `Cli::launch_args` e as conversões
 //! `From<CliMode> for CaptureMode`, `From<CliAfter> for AfterCapture`,
 //! `From<CliTiming> for CaptureTiming` e `From<CliTiming> for TimingPreference`.
@@ -109,8 +110,8 @@ impl From<CliTiming> for TimingPreference {
 
 /// Argumentos de linha de comando suportados pelo executável `lx-snippingtool`.
 /// Armazena: `mode`, `delay`, `editor`, `history`, `tray`, `install_shortcut`, `hold_clipboard`,
-/// `hold_notify`, `hold_offer_edit`, `prototype_live`, `timing`, `private`, `home`, `quick` e
-/// `after` | Principais métodos: `Parser::parse` (derivado via `clap`) e `launch_args`.
+/// `hold_notify`, `hold_offer_edit`, `prototype_live`, `timing`, `private`, `home`, `quick`,
+/// `after` e `settings` | Principais métodos: `Parser::parse` (derivado via `clap`) e `launch_args`.
 #[derive(Debug, Parser)]
 #[command(
     name = "lx-snippingtool",
@@ -177,6 +178,10 @@ pub struct Cli {
     /// What to do with the captured image (overrides --quick and preferences).
     #[arg(long, value_enum, conflicts_with_all = ["editor", "history"])]
     pub after: Option<CliAfter>,
+
+    /// Abre os Ajustes: a tela inicial com o painel de preferências já aberto.
+    #[arg(long, conflicts_with_all = ["editor", "history", "mode", "delay", "timing", "quick", "after"])]
+    pub settings: bool,
 }
 
 impl Cli {
@@ -193,7 +198,7 @@ impl Cli {
             home: self.home,
             history: self.history,
             editor: self.editor.clone(),
-            settings: false,
+            settings: self.settings,
         }
     }
 }
@@ -201,3 +206,7 @@ impl Cli {
 #[cfg(test)]
 #[path = "tests/cli_acceptance.rs"]
 mod cli_acceptance;
+
+#[cfg(test)]
+#[path = "tests/cli_settings_acceptance.rs"]
+mod cli_settings_acceptance;
