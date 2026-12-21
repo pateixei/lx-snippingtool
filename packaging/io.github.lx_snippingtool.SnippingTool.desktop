@@ -1,23 +1,29 @@
 [Desktop Entry]
 Type=Application
 Name=Snipping Tool
+Name[pt_BR]=Ferramenta de Captura
 GenericName=Screen Capture & Annotation
+GenericName[pt_BR]=Captura e anotação de tela
 Comment=Capture, annotate, and redact screen snips
+Comment[pt_BR]=Capture, anote e oculte partes da tela
 Exec=lx-snippingtool --home %f
-MimeType=image/png;image/jpeg;
-Icon=accessories-screenshot
+Icon=io.github.lx_snippingtool.SnippingTool
 Terminal=false
 Categories=Utility;Graphics;
 Keywords=screenshot;snip;capture;annotation;redact;
+Keywords[pt_BR]=captura;tela;recorte;anotação;ocultar;
+MimeType=image/png;image/jpeg;
 StartupWMClass=lx-snippingtool
 Actions=NewSnip;History;Settings;
 
 [Desktop Action NewSnip]
 Name=New Snip
+Name[pt_BR]=Nova captura
 Exec=lx-snippingtool --mode rect
 
 [Desktop Action History]
 Name=Snip History
+Name[pt_BR]=Histórico de capturas
 Exec=lx-snippingtool --history
 
 [Desktop Action Settings]

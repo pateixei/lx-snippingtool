@@ -1,7 +1,7 @@
 //! Módulo: `main`
 //! Objetivos: Ponto de entrada do binário `lx-snippingtool`, incluindo a abertura direta dos Ajustes (`--settings`),
 //! gerenciando parsing de CLI, trava de instância única, despacho entre runners (`iced::daemon` no X11/GNOME/Windows e `iced_layershell` no KDE/wlroots), integração opcional com GTK4/Libadwaita no Linux, bandeja/atalho global (`--tray`), abertura de pasta salva execução dos efeitos do coordenador de captura congelada e manutenção de clipboard/notificação pós-saída.
-//! Principais itens: o módulo `cli` (argumentos de linha de comando), `delivery_plan`, `editor_from_reader`, `editor_from_file`, `resolve_live`, `FrozenFrame`, `try_capture_lock`, `spawn_capture`, `AppPhase`, `AppMessage`, `AppCore`, `IcedApp`, `LayerShellApp` (Linux), `open_settings_process`, `open_saved_folder` e `main`
+//! Principais itens: o módulo `cli` (argumentos de linha de comando), `delivery_plan`, `editor_from_reader`, `editor_from_file`, `resolve_live`, `FrozenFrame`, `try_capture_lock`, `spawn_capture`, `run_desktop_command`, `ICON_SVG`, `AppPhase`, `AppMessage`, `AppCore`, `IcedApp`, `LayerShellApp` (Linux), `open_settings_process`, `open_saved_folder` e `main`
 //! O módulo `shortcut_setup` executa a instalação e a remoção seguras do atalho global no Linux.
 //! Última alteração: 2026-12-21
 
@@ -3370,6 +3370,61 @@ fn should_use_layershell(is_wayland: bool) -> bool {
     !desktop.to_ascii_uppercase().contains("GNOME")
 }
 
+/// Ícone próprio do aplicativo, instalado por `--install-desktop`.
+#[cfg(target_os = "linux")]
+const ICON_SVG: &[u8] =
+    include_bytes!("../../../packaging/io.github.lx_snippingtool.SnippingTool.svg");
+
+/// Instala ou remove o lançador `.desktop` e o ícone do usuário.
+/// Input: `uninstall` | Output: linhas a imprimir no terminal, ou a mensagem de erro.
+#[cfg(target_os = "linux")]
+fn run_desktop_command(uninstall: bool) -> Result<Vec<String>, String> {
+    let data_home = lx_snip_core::desktop::user_data_home(|name| std::env::var(name).ok())
+        .ok_or_else(|| "neither XDG_DATA_HOME nor HOME is set".to_string())?;
+    let mut lines = Vec::new();
+
+    if uninstall {
+        let report = lx_snip_core::desktop::uninstall_desktop_files(&data_home, ICON_SVG)
+            .map_err(|err| err.to_string())?;
+        lines.extend(
+            report
+                .removed
+                .iter()
+                .map(|path| format!("Removed {}", path.display())),
+        );
+        lines.extend(
+            report
+                .kept
+                .iter()
+                .map(|path| format!("Kept {} (not created by lx-snippingtool)", path.display())),
+        );
+        if lines.is_empty() {
+            lines.push("Nothing to remove.".to_string());
+        }
+    } else {
+        let exe = std::env::current_exe().map_err(|err| err.to_string())?;
+        let report = lx_snip_core::desktop::install_desktop_files(&data_home, &exe, ICON_SVG)
+            .map_err(|err| err.to_string())?;
+        lines.push(format!("Installed {}", report.paths.desktop_file.display()));
+        if report.icon_written {
+            lines.push(format!("Installed {}", report.paths.icon_file.display()));
+        } else {
+            lines.push(format!(
+                "Kept existing icon {}",
+                report.paths.icon_file.display()
+            ));
+        }
+        lines.push("Undo with: lx-snippingtool --uninstall-desktop".to_string());
+    }
+
+    let _ = Command::new("update-desktop-database")
+        .arg(data_home.join("applications"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    Ok(lines)
+}
+
 /// Registra o executável no menu Run do usuário (`HKCU\...\Run` com `--tray`) e grava o AUMID para Toast/Ctrl+Shift+S no Windows 11.
 /// Input: nenhum | Output: `Result<(), String>`.
 #[cfg(target_os = "windows")]
@@ -3482,6 +3537,26 @@ fn main() {
     if cli.uninstall_shortcut {
         eprintln!("--uninstall-shortcut is not available on this OS yet");
         std::process::exit(1);
+    }
+
+    if cli.install_desktop || cli.uninstall_desktop {
+        #[cfg(target_os = "linux")]
+        let res = run_desktop_command(cli.uninstall_desktop);
+        #[cfg(not(target_os = "linux"))]
+        let res: Result<Vec<String>, String> =
+            Err("--install-desktop is only available on Linux".to_string());
+        match res {
+            Ok(lines) => {
+                for line in lines {
+                    println!("{line}");
+                }
+                return;
+            }
+            Err(err) => {
+                eprintln!("{err}");
+                std::process::exit(1);
+            }
+        }
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -3937,3 +4012,7 @@ mod editor_settings_acceptance;
 #[cfg(test)]
 #[path = "tests/open_with_acceptance.rs"]
 mod open_with_acceptance;
+
+#[cfg(test)]
+#[path = "tests/desktop_install_acceptance.rs"]
+mod desktop_install_acceptance;

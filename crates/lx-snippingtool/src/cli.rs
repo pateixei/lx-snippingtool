@@ -7,7 +7,9 @@
 //! Principais itens: `Cli`, `CliMode`, `CliAfter`, `CliTiming`, `Cli::launch_args` e as conversões
 //! `From<CliMode> for CaptureMode`, `From<CliAfter> for AfterCapture`,
 //! `From<CliTiming> for CaptureTiming` e `From<CliTiming> for TimingPreference`. A instalação e a
-//! remoção do atalho global são expostas por `--install-shortcut` e `--uninstall-shortcut`.
+//! remoção do atalho global são expostas por `--install-shortcut` e `--uninstall-shortcut`;
+//! a instalação e a remoção do lançador e ícone do usuário são expostas por
+//! `--install-desktop` e `--uninstall-desktop`.
 //! Última alteração: 2026-12-21
 
 use std::path::PathBuf;
@@ -112,7 +114,7 @@ impl From<CliTiming> for TimingPreference {
 
 /// Argumentos de linha de comando suportados pelo executável `lx-snippingtool`.
 /// Armazena: `mode`, `delay`, `editor`, `history`, `tray`, `install_shortcut`, `uninstall_shortcut`,
-/// `hold_clipboard`,
+/// `install_desktop`, `uninstall_desktop`, `hold_clipboard`,
 /// `hold_notify`, `hold_offer_edit`, `prototype_live`, `timing`, `private`, `home`, `quick`,
 /// `after`, `settings` e `file` | Principais métodos: `Parser::parse` (derivado via `clap`) e `launch_args`.
 #[derive(Debug, Parser)]
@@ -149,6 +151,14 @@ pub struct Cli {
     /// Remove the global shortcut registered by --install-shortcut (GNOME) and exit.
     #[arg(long)]
     pub uninstall_shortcut: bool,
+
+    /// Install the launcher (.desktop with "Open With" for PNG/JPEG) and icon for this user, then exit.
+    #[arg(long, conflicts_with = "uninstall_desktop")]
+    pub install_desktop: bool,
+
+    /// Remove the launcher and icon installed by --install-desktop, then exit.
+    #[arg(long)]
+    pub uninstall_desktop: bool,
 
     /// Internal: own the clipboard for a PNG read from stdin until it is replaced.
     #[arg(long, hide = true)]
