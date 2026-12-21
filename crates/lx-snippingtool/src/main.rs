@@ -25,10 +25,13 @@ mod holder;
 mod icons;
 #[cfg(target_os = "linux")]
 mod live_bar;
+#[cfg(target_os = "linux")]
+mod local_clock;
 mod native_ui;
 mod notification;
 mod overlay;
 mod recorder;
+mod save_dialog;
 mod tray;
 
 use std::collections::HashMap;
@@ -80,9 +83,7 @@ use crate::capture_windows::{list_windows, WindowsCaptureBackend};
 use crate::cli::Cli;
 #[cfg(not(target_os = "linux"))]
 use crate::clipboard::AutoClipboardBackend;
-use crate::editor::{
-    pick_color_via_system, save_as_via_portal, EditorAction, EditorMessage, EditorState, UiTheme,
-};
+use crate::editor::{pick_color_via_system, EditorAction, EditorMessage, EditorState, UiTheme};
 use crate::history_view::{HistoryAction, HistoryMessage, HistoryState};
 use crate::overlay::{OverlayMessage, OverlayOutcome, OverlayState};
 use crate::recorder::{ActiveRecording, PreparedRecording};
@@ -803,16 +804,22 @@ impl AppCore {
                         width,
                         height,
                         scene,
-                    }) => Task::perform(
-                        async move {
-                            let res = save_as_via_portal(base_rgba, width, height, scene).await;
-                            if let Ok(Some(ref saved_path)) = res {
-                                open_saved_folder(saved_path.clone()).await;
-                            }
-                            res
-                        },
-                        |res| AppMessage::Editor(EditorMessage::SaveCompleted(res)),
-                    ),
+                    }) => {
+                        let config = self.config.clone();
+                        Task::perform(
+                            async move {
+                                let res = save_dialog::save_with_preferences(
+                                    base_rgba, width, height, scene, config,
+                                )
+                                .await;
+                                if let Ok(Some(ref saved_path)) = res {
+                                    open_saved_folder(saved_path.clone()).await;
+                                }
+                                res
+                            },
+                            |res| AppMessage::Editor(EditorMessage::SaveCompleted(res)),
+                        )
+                    }
                     Some(EditorAction::PickCustomColor { slot, initial }) => Task::perform(
                         async move { (slot, pick_color_via_system(initial).await) },
                         |(slot, col)| {
@@ -923,9 +930,13 @@ impl AppCore {
                         let width = editor.width;
                         let height = editor.height;
                         let scene = editor.scene.clone();
+                        let config = self.config.clone();
                         Task::perform(
                             async move {
-                                let res = save_as_via_portal(base_rgba, width, height, scene).await;
+                                let res = save_dialog::save_with_preferences(
+                                    base_rgba, width, height, scene, config,
+                                )
+                                .await;
                                 if let Ok(Some(ref saved_path)) = res {
                                     open_saved_folder(saved_path.clone()).await;
                                 }
@@ -2162,7 +2173,8 @@ impl AppCore {
             frame.supports_window,
             frame.windows.clone(),
         )
-        .with_dark_theme(self.system_dark);
+        .with_dark_theme(self.system_dark)
+        .with_dim_alpha(self.config.overlay_alpha());
         self.phase = AppPhase::Overlay(overlay);
         if use_layershell {
             // A superfície layer-shell é aberta por `LayerShellApp::update`.
@@ -3452,7 +3464,9 @@ fn main() {
     let origin = launch.origin;
     let after = overrides.after;
 
-    let system_dark = native_ui::detect_system_dark_theme();
+    let system_dark = config
+        .theme
+        .resolve_dark(native_ui::detect_system_dark_theme());
     let initial_phase = match &launch_plan.intent {
         LaunchIntent::Editor(path) => {
             let loaded = if path.as_os_str() == "-" {
