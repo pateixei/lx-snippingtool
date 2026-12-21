@@ -2,6 +2,7 @@
 //! Objetivos: Ponto de entrada do binário `lx-snippingtool`, incluindo a abertura direta dos Ajustes (`--settings`),
 //! gerenciando parsing de CLI, trava de instância única, despacho entre runners (`iced::daemon` no X11/GNOME/Windows e `iced_layershell` no KDE/wlroots), integração opcional com GTK4/Libadwaita no Linux, bandeja/atalho global (`--tray`), abertura de pasta salva execução dos efeitos do coordenador de captura congelada e manutenção de clipboard/notificação pós-saída.
 //! Principais itens: o módulo `cli` (argumentos de linha de comando), `delivery_plan`, `editor_from_reader`, `resolve_live`, `FrozenFrame`, `try_capture_lock`, `spawn_capture`, `AppPhase`, `AppMessage`, `AppCore`, `IcedApp`, `LayerShellApp` (Linux), `open_settings_process`, `open_saved_folder` e `main`
+//! O módulo `shortcut_setup` executa a instalação e a remoção seguras do atalho global no Linux.
 //! Última alteração: 2026-12-21
 
 #![cfg_attr(
@@ -35,6 +36,8 @@ mod notification;
 mod overlay;
 mod recorder;
 mod save_dialog;
+#[cfg(target_os = "linux")]
+mod shortcut_setup;
 mod tray;
 
 use std::collections::HashMap;
@@ -3350,59 +3353,6 @@ fn should_use_layershell(is_wayland: bool) -> bool {
     !desktop.to_ascii_uppercase().contains("GNOME")
 }
 
-/// Registra o atalho global `Ctrl+Shift+S` nas configurações personalizadas do GNOME via `gsettings`.
-/// Input: nenhum | Output: `Result<(), String>`
-#[cfg(target_os = "linux")]
-fn install_gnome_shortcut() -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let cmd = format!("{} --mode rect", exe.display());
-    let base = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/lx-snippingtool/";
-
-    let out = std::process::Command::new("gsettings")
-        .args([
-            "get",
-            "org.gnome.settings-daemon.plugins.media-keys",
-            "custom-keybindings",
-        ])
-        .output()
-        .map_err(|e| format!("failed to run gsettings: {e}"))?;
-    let existing = String::from_utf8_lossy(&out.stdout).trim().to_string();
-
-    let updated = if existing == "@as []" || existing.is_empty() {
-        format!("['{base}']")
-    } else if existing.contains(base) {
-        existing
-    } else if let Some(stripped) = existing.strip_suffix(']') {
-        format!("{stripped}, '{base}']")
-    } else {
-        format!("['{base}']")
-    };
-
-    let schema_path =
-        format!("org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:{base}");
-    for args in [
-        vec![
-            "set",
-            "org.gnome.settings-daemon.plugins.media-keys",
-            "custom-keybindings",
-            &updated,
-        ],
-        vec!["set", &schema_path, "name", "LX Snipping Tool"],
-        vec!["set", &schema_path, "command", &cmd],
-        vec!["set", &schema_path, "binding", "<Control><Shift>s"],
-    ] {
-        let status = std::process::Command::new("gsettings")
-            .args(args)
-            .status()
-            .map_err(|e| format!("failed to run gsettings set: {e}"))?;
-        if !status.success() {
-            return Err("gsettings set returned non-zero status".to_string());
-        }
-    }
-    println!("Registered Ctrl+Shift+S -> {cmd}");
-    Ok(())
-}
-
 /// Registra o executável no menu Run do usuário (`HKCU\...\Run` com `--tray`) e grava o AUMID para Toast/Ctrl+Shift+S no Windows 11.
 /// Input: nenhum | Output: `Result<(), String>`.
 #[cfg(target_os = "windows")]
@@ -3496,12 +3446,32 @@ fn main() {
         return;
     }
 
+    #[cfg(target_os = "linux")]
+    if cli.install_shortcut || cli.uninstall_shortcut {
+        let (message, code) = if cli.uninstall_shortcut {
+            shortcut_setup::run_uninstall_shortcut()
+        } else {
+            shortcut_setup::run_install_shortcut()
+        };
+        if code == 0 {
+            println!("{message}");
+            return;
+        }
+        eprintln!("{message}");
+        std::process::exit(code);
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    if cli.uninstall_shortcut {
+        eprintln!("--uninstall-shortcut is not available on this OS yet");
+        std::process::exit(1);
+    }
+
+    #[cfg(not(target_os = "linux"))]
     if cli.install_shortcut {
-        #[cfg(target_os = "linux")]
-        let res = install_gnome_shortcut();
         #[cfg(target_os = "windows")]
         let res = install_windows_shortcut();
-        #[cfg(all(not(target_os = "linux"), not(target_os = "windows")))]
+        #[cfg(not(target_os = "windows"))]
         let res: Result<(), String> = Err("Shortcut registration unsupported on this OS".into());
 
         if let Err(err) = res {

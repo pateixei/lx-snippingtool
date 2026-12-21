@@ -5,7 +5,8 @@
 //! abertura direta dos Ajustes por `--settings`.
 //! Principais itens: `Cli`, `CliMode`, `CliAfter`, `CliTiming`, `Cli::launch_args` e as conversões
 //! `From<CliMode> for CaptureMode`, `From<CliAfter> for AfterCapture`,
-//! `From<CliTiming> for CaptureTiming` e `From<CliTiming> for TimingPreference`.
+//! `From<CliTiming> for CaptureTiming` e `From<CliTiming> for TimingPreference`. A instalação e a
+//! remoção do atalho global são expostas por `--install-shortcut` e `--uninstall-shortcut`.
 //! Última alteração: 2026-12-21
 
 use std::path::PathBuf;
@@ -109,7 +110,8 @@ impl From<CliTiming> for TimingPreference {
 }
 
 /// Argumentos de linha de comando suportados pelo executável `lx-snippingtool`.
-/// Armazena: `mode`, `delay`, `editor`, `history`, `tray`, `install_shortcut`, `hold_clipboard`,
+/// Armazena: `mode`, `delay`, `editor`, `history`, `tray`, `install_shortcut`, `uninstall_shortcut`,
+/// `hold_clipboard`,
 /// `hold_notify`, `hold_offer_edit`, `prototype_live`, `timing`, `private`, `home`, `quick`,
 /// `after` e `settings` | Principais métodos: `Parser::parse` (derivado via `clap`) e `launch_args`.
 #[derive(Debug, Parser)]
@@ -140,8 +142,12 @@ pub struct Cli {
     pub tray: bool,
 
     /// Register Ctrl+Shift+S global shortcut (gsettings on GNOME, Windows Run tray startup on Windows) and exit.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "uninstall_shortcut")]
     pub install_shortcut: bool,
+
+    /// Remove the global shortcut registered by --install-shortcut (GNOME) and exit.
+    #[arg(long)]
+    pub uninstall_shortcut: bool,
 
     /// Internal: own the clipboard for a PNG read from stdin until it is replaced.
     #[arg(long, hide = true)]
