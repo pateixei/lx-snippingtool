@@ -2,7 +2,8 @@
 //! Objetivos: Definir os argumentos de linha de comando do binário `lx-snippingtool` com `clap`,
 //! validar os conflitos entre as flags e converter cada pedido na linha de comando no contrato puro
 //! do núcleo (`LaunchArgs`), sem qualquer E/S nem decisão de interface. O objetivo inclui a
-//! abertura direta dos Ajustes por `--settings`.
+//! abertura direta dos Ajustes por `--settings` e de um arquivo PNG ou JPEG posicional por
+//! `FILE`, usado pelo desktop "Abrir com".
 //! Principais itens: `Cli`, `CliMode`, `CliAfter`, `CliTiming`, `Cli::launch_args` e as conversões
 //! `From<CliMode> for CaptureMode`, `From<CliAfter> for AfterCapture`,
 //! `From<CliTiming> for CaptureTiming` e `From<CliTiming> for TimingPreference`. A instalação e a
@@ -113,7 +114,7 @@ impl From<CliTiming> for TimingPreference {
 /// Armazena: `mode`, `delay`, `editor`, `history`, `tray`, `install_shortcut`, `uninstall_shortcut`,
 /// `hold_clipboard`,
 /// `hold_notify`, `hold_offer_edit`, `prototype_live`, `timing`, `private`, `home`, `quick`,
-/// `after` e `settings` | Principais métodos: `Parser::parse` (derivado via `clap`) e `launch_args`.
+/// `after`, `settings` e `file` | Principais métodos: `Parser::parse` (derivado via `clap`) e `launch_args`.
 #[derive(Debug, Parser)]
 #[command(
     name = "lx-snippingtool",
@@ -188,6 +189,10 @@ pub struct Cli {
     /// Abre os Ajustes: a tela inicial com o painel de preferências já aberto.
     #[arg(long, conflicts_with_all = ["editor", "history", "mode", "delay", "timing", "quick", "after"])]
     pub settings: bool,
+
+    /// PNG or JPEG file to open in the editor (used by "Open With" through `%f`).
+    #[arg(value_name = "FILE")]
+    pub file: Option<PathBuf>,
 }
 
 impl Cli {
@@ -205,7 +210,7 @@ impl Cli {
             history: self.history,
             editor: self.editor.clone(),
             settings: self.settings,
-            open_file: None,
+            open_file: self.file.clone(),
         }
     }
 }

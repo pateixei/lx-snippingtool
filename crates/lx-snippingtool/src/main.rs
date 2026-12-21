@@ -1,7 +1,7 @@
 //! Módulo: `main`
 //! Objetivos: Ponto de entrada do binário `lx-snippingtool`, incluindo a abertura direta dos Ajustes (`--settings`),
 //! gerenciando parsing de CLI, trava de instância única, despacho entre runners (`iced::daemon` no X11/GNOME/Windows e `iced_layershell` no KDE/wlroots), integração opcional com GTK4/Libadwaita no Linux, bandeja/atalho global (`--tray`), abertura de pasta salva execução dos efeitos do coordenador de captura congelada e manutenção de clipboard/notificação pós-saída.
-//! Principais itens: o módulo `cli` (argumentos de linha de comando), `delivery_plan`, `editor_from_reader`, `resolve_live`, `FrozenFrame`, `try_capture_lock`, `spawn_capture`, `AppPhase`, `AppMessage`, `AppCore`, `IcedApp`, `LayerShellApp` (Linux), `open_settings_process`, `open_saved_folder` e `main`
+//! Principais itens: o módulo `cli` (argumentos de linha de comando), `delivery_plan`, `editor_from_reader`, `editor_from_file`, `resolve_live`, `FrozenFrame`, `try_capture_lock`, `spawn_capture`, `AppPhase`, `AppMessage`, `AppCore`, `IcedApp`, `LayerShellApp` (Linux), `open_settings_process`, `open_saved_folder` e `main`
 //! O módulo `shortcut_setup` executa a instalação e a remoção seguras do atalho global no Linux.
 //! Última alteração: 2026-12-21
 
@@ -69,6 +69,7 @@ use lx_snip_core::delivery::{resolve, AfterCapture, DeliveryPlan, DeliveryReques
 use lx_snip_core::export::{encode_rgba, render_and_export, ExportFormat};
 use lx_snip_core::flow::{CaptureCoordinator, CaptureEffect, CaptureEvent, CaptureRequest};
 use lx_snip_core::home::{recent_items, MAX_RECENTS};
+use lx_snip_core::import::{decode_image, ImportError, MAX_IMPORT_BYTES};
 use lx_snip_core::launch::{plan_launch, settings_command_args, LaunchIntent};
 use lx_snip_core::platform::{CaptureBackend, CapturedImage, OutputGeometry, WindowBounds};
 use lx_snip_core::scene::Point;
@@ -134,6 +135,22 @@ fn editor_from_reader(mut reader: impl std::io::Read) -> Result<EditorState, Str
         .to_rgba8();
     let (width, height) = image.dimensions();
     Ok(EditorState::new(image.into_raw(), width, height))
+}
+
+/// Abre o editor a partir de um arquivo PNG ou JPEG, com os limites de `import::decode_image`.
+/// Input: `path` do arquivo | Output: `EditorState` ou a mensagem de erro com o caminho; outros
+/// formatos (GIF, BMP, WebP etc.) são recusados mesmo quando a crate `image` os decodificaria.
+fn editor_from_file(path: &std::path::Path) -> Result<EditorState, String> {
+    let fail = |reason: String| format!("failed to open {}: {reason}", path.display());
+    let meta = std::fs::metadata(path).map_err(|e| fail(e.to_string()))?;
+    if meta.len() > MAX_IMPORT_BYTES as u64 {
+        return Err(fail(
+            ImportError::TooManyBytes(MAX_IMPORT_BYTES).to_string(),
+        ));
+    }
+    let bytes = std::fs::read(path).map_err(|e| fail(e.to_string()))?;
+    let image = decode_image(&bytes).map_err(|e| fail(e.to_string()))?;
+    Ok(EditorState::new(image.rgba, image.width, image.height))
 }
 
 /// Decide se a captura será ao vivo, sem nunca trocar de modo em silêncio.
@@ -3612,7 +3629,7 @@ fn main() {
             let loaded = if path.as_os_str() == "-" {
                 editor_from_reader(std::io::stdin().lock())
             } else {
-                EditorState::from_png_file(path)
+                editor_from_file(path)
             };
             match loaded {
                 Ok(ed) => AppPhase::Editor(ed.with_theme(UiTheme::from_dark(system_dark))),
@@ -3916,3 +3933,7 @@ mod tests {
 #[cfg(test)]
 #[path = "tests/editor_settings_acceptance.rs"]
 mod editor_settings_acceptance;
+
+#[cfg(test)]
+#[path = "tests/open_with_acceptance.rs"]
+mod open_with_acceptance;
