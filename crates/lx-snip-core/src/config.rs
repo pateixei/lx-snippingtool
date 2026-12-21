@@ -1,8 +1,10 @@
 //! Módulo: `config`
 //! Objetivos: Definir o esquema de configuração da aplicação, aplicar os padrões e limites das
 //! preferências da Fase 2 (destino de salvamento, nome de arquivo, formato de imagem, qualidade
-//! JPEG, tema, modo privado e temporização) e garantir leitura e gravação atômica em TOML.
+//! JPEG, tema, modo privado, temporização e preferência de idioma) e garantir leitura e gravação
+//! atômica em TOML.
 //! Principais itens: `CaptureMode`, `ImageFormat`, `ThemePreference`, `TimingPreference`,
+//! `LanguagePreference`,
 //! `AppConfig` (com `sanitized`, `export_format` e `overlay_alpha`),
 //! `ThemePreference::resolve_dark`, `DEFAULT_FILE_NAME_PATTERN`, `DEFAULT_OVERLAY_OPACITY`,
 //! `MAX_OVERLAY_OPACITY`, `VALID_DELAY_SECS`, `is_valid_delay`, `default_notify`, `ConfigError`,
@@ -15,6 +17,7 @@ use std::path::{Path, PathBuf};
 
 use crate::delivery::AfterCapture;
 use crate::export::{ExportFormat, DEFAULT_JPEG_QUALITY};
+use crate::i18n::LanguagePreference;
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -154,12 +157,13 @@ impl From<TimingPreference> for crate::capture::CaptureTiming {
 /// Representa a configuração persistente do usuário armazenada em `config.toml`.
 /// Armazena: `default_mode`, `default_delay_secs`, `auto_copy`, `save_original_to_history`,
 /// `history_max_items`, `after_capture`, `notify`, `save_dir`, `file_name_pattern`,
-/// `image_format`, `jpeg_quality`, `theme`, `private_mode`, `timing` e `overlay_opacity` |
-/// Principais métodos: `Default::default`, `sanitized`, `export_format` e `overlay_alpha`.
+/// `image_format`, `jpeg_quality`, `theme`, `private_mode`, `timing`, `overlay_opacity` e
+/// `language` | Principais métodos: `Default::default`, `sanitized`, `export_format` e
+/// `overlay_alpha`.
 ///
 /// Arquivos antigos, escritos antes das chaves `after_capture`, `notify`, das preferências da
-/// Fase 2 e de `overlay_opacity`, continuam carregando com os padrões dos campos ausentes, sem
-/// alterar as demais preferências já gravadas.
+/// Fase 2, de `overlay_opacity` e de `language`, continuam carregando com os padrões dos campos
+/// ausentes, sem alterar as demais preferências já gravadas.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -200,6 +204,8 @@ pub struct AppConfig {
     pub timing: TimingPreference,
     /// Opacidade do escurecimento do seletor congelado, em porcentagem (`0..=MAX_OVERLAY_OPACITY`).
     pub overlay_opacity: u8,
+    /// Idioma da interface; `Auto` (padrão, também para arquivos antigos) segue o sistema.
+    pub language: LanguagePreference,
 }
 
 /// Valor padrão de `AppConfig::notify`, preservando o comportamento atual de notificar após copiar.
@@ -228,6 +234,7 @@ impl Default for AppConfig {
             private_mode: false,
             timing: TimingPreference::Auto,
             overlay_opacity: DEFAULT_OVERLAY_OPACITY,
+            language: LanguagePreference::Auto,
         }
     }
 }
@@ -441,6 +448,7 @@ mod tests {
             private_mode: true,
             timing: TimingPreference::Live,
             overlay_opacity: 42,
+            language: LanguagePreference::PtBr,
         };
 
         save_atomic_to(&cfg, &path).unwrap();
@@ -521,6 +529,7 @@ mod tests {
             private_mode: true,
             timing: TimingPreference::Frozen,
             overlay_opacity: 120,
+            language: LanguagePreference::En,
         };
         let clean = cfg.sanitized();
 

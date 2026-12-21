@@ -14,6 +14,7 @@ use crate::config::{
     AppConfig, ImageFormat, ThemePreference, TimingPreference, MAX_OVERLAY_OPACITY,
 };
 use crate::delivery::AfterCapture;
+use crate::i18n::LanguagePreference;
 use crate::settings::{file_name_with_extension, FileNameError, Stamp};
 
 /// Limites aceitos para a qualidade JPEG exibida no formulário.
@@ -59,8 +60,8 @@ pub const FORMAT_CHOICES: [ImageFormat; 2] = [ImageFormat::Png, ImageFormat::Jpe
 
 /// Uma alteração de um campo do formulário de Ajustes.
 /// Armazena: uma variante por campo do formulário (`Timing`, `OverlayOpacity`, `AfterCapture`,
-/// `SaveDir`, `FileNamePattern`, `ImageFormat`, `JpegQuality`, `Theme`, `PrivateMode` e `Notify`) |
-/// Principais métodos: nenhum (tipo de dados).
+/// `SaveDir`, `FileNamePattern`, `ImageFormat`, `JpegQuality`, `Theme`, `PrivateMode`, `Notify` e
+/// `Language`) | Principais métodos: nenhum (tipo de dados).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SettingsEdit {
     /// Nova temporização da captura.
@@ -83,6 +84,8 @@ pub enum SettingsEdit {
     PrivateMode(bool),
     /// Nova preferência de notificação após copiar.
     Notify(bool),
+    /// Nova preferência de idioma da interface.
+    Language(LanguagePreference),
 }
 
 /// Rascunho editável das preferências; só vira arquivo quando o binário grava `validate`.
@@ -147,6 +150,7 @@ impl SettingsDraft {
             SettingsEdit::Theme(theme) => self.current.theme = theme,
             SettingsEdit::PrivateMode(private) => self.current.private_mode = private,
             SettingsEdit::Notify(notify) => self.current.notify = notify,
+            SettingsEdit::Language(language) => self.current.language = language,
         }
     }
 
