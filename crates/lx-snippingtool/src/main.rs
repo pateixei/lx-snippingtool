@@ -1,6 +1,6 @@
 //! Módulo: `main`
 //! Objetivos: Ponto de entrada do binário `lx-snippingtool`, gerenciando parsing de CLI, trava de instância única, despacho entre runners (`iced::daemon` no X11/GNOME/Windows e `iced_layershell` no KDE/wlroots), integração opcional com GTK4/Libadwaita no Linux, bandeja/atalho global (`--tray`), abertura de pasta salva execução dos efeitos do coordenador de captura congelada e manutenção de clipboard/notificação pós-saída.
-//! Principais itens: `Cli`, `CliTiming`, `CliAfter`, `delivery_plan`, `editor_from_reader`, `resolve_live`, `FrozenFrame`, `try_capture_lock`, `AppPhase`, `AppMessage`, `AppCore`, `IcedApp`, `LayerShellApp` (Linux), `open_saved_folder` e `main`
+//! Principais itens: o módulo `cli` (argumentos de linha de comando), `delivery_plan`, `editor_from_reader`, `resolve_live`, `FrozenFrame`, `try_capture_lock`, `AppPhase`, `AppMessage`, `AppCore`, `IcedApp`, `LayerShellApp` (Linux), `open_saved_folder` e `main`
 //! Última alteração: 2026-12-21
 
 #![cfg_attr(
@@ -16,6 +16,7 @@ mod capture_wayland;
 mod capture_windows;
 #[cfg(target_os = "linux")]
 mod capture_x11;
+mod cli;
 mod clipboard;
 mod editor;
 mod history_view;
@@ -40,7 +41,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use clap::{Parser, ValueEnum};
+use clap::Parser;
 use iced::keyboard;
 use iced::widget::{button, container, row, text, Column};
 use iced::{Alignment, Element, Length, Size, Subscription, Task};
@@ -53,12 +54,14 @@ use iced_layershell::{to_layer_message, WindowInfoMarker};
 use lx_snip_core::capture::{
     AttemptId, CaptureFailure, CaptureTiming, EffectiveTiming, LiveSupport, Selection,
 };
-use lx_snip_core::config::{load_or_default, AppConfig, CaptureMode};
+use lx_snip_core::config::{load_or_default, AppConfig, CaptureMode, TimingPreference};
 use lx_snip_core::delivery::{resolve, AfterCapture, DeliveryPlan, DeliveryRequest, EntryPoint};
 use lx_snip_core::export::{encode_rgba, render_and_export, ExportFormat};
 use lx_snip_core::flow::{CaptureCoordinator, CaptureEffect, CaptureEvent, CaptureRequest};
+use lx_snip_core::launch::{plan_launch, LaunchIntent};
 use lx_snip_core::platform::{CaptureBackend, CapturedImage, OutputGeometry, WindowBounds};
 use lx_snip_core::scene::Point;
+use lx_snip_core::settings::{resolve_launch, EntryDefaults, LaunchOverrides};
 use lx_snip_core::storage::SnipStore;
 use lx_snip_core::telemetry::init_telemetry;
 use tracing::{error, info, warn};
@@ -74,6 +77,7 @@ use crate::capture_x11::{list_x11_windows, X11CaptureBackend};
 type WaylandSourceBinding = ();
 #[cfg(target_os = "windows")]
 use crate::capture_windows::{list_windows, WindowsCaptureBackend};
+use crate::cli::Cli;
 #[cfg(not(target_os = "linux"))]
 use crate::clipboard::AutoClipboardBackend;
 use crate::editor::{
@@ -86,123 +90,13 @@ use crate::tray::{RecordingTrayHandle, TrayRecordingCmd};
 #[cfg(not(target_os = "linux"))]
 use lx_snip_core::platform::ClipboardBackend;
 
-/// Opções de modo de captura aceitas via argumento `--mode` da linha de comando.
-/// Armazena: variantes `Rect`, `Freeform`, `Window`, `Full` e `Record` | Principais métodos: `From<CliMode> for CaptureMode`
-#[derive(Debug, Clone, Copy, ValueEnum)]
-enum CliMode {
-    Rect,
-    Freeform,
-    Window,
-    Full,
-    Record,
-}
-
-impl From<CliMode> for CaptureMode {
-    /// Converte o modo informado na linha de comando (`CliMode`) para o `CaptureMode` interno.
-    /// Input: `value` (`CliMode`) | Output: variante correspondente de `CaptureMode`
-    fn from(value: CliMode) -> Self {
-        match value {
-            CliMode::Rect => CaptureMode::Rect,
-            CliMode::Freeform => CaptureMode::Freeform,
-            CliMode::Window => CaptureMode::Window,
-            CliMode::Full => CaptureMode::Fullscreen,
-            CliMode::Record => CaptureMode::Record,
-        }
-    }
-}
-
-/// Argumentos de linha de comando suportados pelo executável `lx-snippingtool`.
-/// Armazena: `mode`, `delay`, `editor`, `history`, `tray`, `install_shortcut` | Principais métodos: `Parser::parse` (derivado via `clap`)
-#[derive(Debug, Parser)]
-#[command(
-    name = "lx-snippingtool",
-    version,
-    about = "Windows 11 Snipping Tool clone for Linux desktops"
-)]
-struct Cli {
-    /// Capture mode: rect, freeform, window, or full.
-    #[arg(long, value_enum)]
-    mode: Option<CliMode>,
-
-    /// Pre-capture delay in seconds (e.g. 3, 5, 10).
-    #[arg(long)]
-    delay: Option<u8>,
-
-    /// Open an existing PNG file directly in the annotation editor.
-    #[arg(long, value_name = "PATH")]
-    editor: Option<PathBuf>,
-
-    /// Open the local Snip History browser.
-    #[arg(long)]
-    history: bool,
-
-    /// Register an optional StatusNotifierItem (`ksni`) system tray icon.
-    #[arg(long)]
-    tray: bool,
-
-    /// Register Ctrl+Shift+S global shortcut (gsettings on GNOME, Windows Run tray startup on Windows) and exit.
-    #[arg(long)]
-    install_shortcut: bool,
-
-    /// Internal: own the clipboard for a PNG read from stdin until it is replaced.
-    #[arg(long, hide = true)]
-    hold_clipboard: bool,
-
-    /// Internal: history file offered by the holder notification.
-    #[arg(long, hide = true, requires = "hold_clipboard")]
-    hold_notify: Option<PathBuf>,
-
-    /// Internal: offer editing from memory in the holder notification.
-    #[arg(long, hide = true, requires = "hold_clipboard")]
-    hold_offer_edit: bool,
-
-    /// Run the experimental live-selection prototype on Wayland and exit.
-    #[arg(long, hide = true)]
-    prototype_live: bool,
-
-    /// When to take the pixels: auto, frozen, or live (experimental, GNOME Wayland, rect only).
-    #[arg(long, value_enum, default_value = "auto", conflicts_with_all = ["editor", "history"])]
-    timing: CliTiming,
-
-    /// Quick capture: copy the image and do not open the editor.
-    #[arg(long, conflicts_with_all = ["editor", "history"])]
-    quick: bool,
-
-    /// What to do with the captured image (overrides --quick and preferences).
-    #[arg(long, value_enum, conflicts_with_all = ["editor", "history"])]
-    after: Option<CliAfter>,
-}
-
-/// Destino explícito da captura aceito na linha de comando.
-/// Armazena: variantes `Copy`, `Edit` e `CopyEdit` | Principais métodos: conversão para `AfterCapture`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-enum CliAfter {
-    /// Copia e encerra.
-    Copy,
-    /// Abre o editor.
-    Edit,
-    /// Copia e abre o editor.
-    CopyEdit,
-}
-
-impl From<CliAfter> for AfterCapture {
-    /// Converte a opção da linha de comando no contrato do núcleo.
-    /// Input: `CliAfter` | Output: `AfterCapture`.
-    fn from(value: CliAfter) -> Self {
-        match value {
-            CliAfter::Copy => AfterCapture::Copy,
-            CliAfter::Edit => AfterCapture::Edit,
-            CliAfter::CopyEdit => AfterCapture::CopyEdit,
-        }
-    }
-}
-
 /// Resolve o destino da captura a partir da linha de comando e das preferências.
-/// Input: origem, escolha explícita e `AppConfig` | Output: `DeliveryPlan`.
+/// Input: origem, escolha explícita, `AppConfig` e modo privado | Output: `DeliveryPlan`.
 fn delivery_plan(
     origin: EntryPoint,
     after: Option<AfterCapture>,
     config: &AppConfig,
+    private: bool,
 ) -> DeliveryPlan {
     // Ordem: linha de comando, ponto de entrada e só então a preferência salva.
     let preferred = config
@@ -213,6 +107,7 @@ fn delivery_plan(
         after: after.or(preferred),
         auto_copy: config.auto_copy,
         history: config.save_original_to_history,
+        private,
         ..DeliveryRequest::default()
     })
 }
@@ -231,35 +126,11 @@ fn editor_from_reader(mut reader: impl std::io::Read) -> Result<EditorState, Str
     Ok(EditorState::new(image.into_raw(), width, height))
 }
 
-/// Momento da captura aceito na linha de comando.
-/// Armazena: variantes `Auto`, `Live` e `Frozen` | Principais métodos: conversão para `CaptureTiming`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-enum CliTiming {
-    /// Ao vivo só onde já validado; hoje sempre congelado.
-    Auto,
-    /// Pede a seleção ao vivo.
-    Live,
-    /// Congela a imagem antes da seleção.
-    Frozen,
-}
-
-impl From<CliTiming> for CaptureTiming {
-    /// Converte a opção da linha de comando no contrato do núcleo.
-    /// Input: `CliTiming` | Output: `CaptureTiming`.
-    fn from(value: CliTiming) -> Self {
-        match value {
-            CliTiming::Auto => CaptureTiming::Auto,
-            CliTiming::Live => CaptureTiming::Live,
-            CliTiming::Frozen => CaptureTiming::Frozen,
-        }
-    }
-}
-
 /// Decide se a captura será ao vivo, sem nunca trocar de modo em silêncio.
 /// Input: opção, sessão Wayland, nome do desktop, modo e atraso | Output: `Ok(true)` para ao vivo,
 /// `Ok(false)` para congelado ou a explicação de por que o pedido ao vivo não pode ser atendido.
 fn resolve_live(
-    timing: CliTiming,
+    timing: TimingPreference,
     is_wayland: bool,
     desktop: &str,
     mode: CaptureMode,
@@ -480,7 +351,7 @@ struct FrozenFrame {
 }
 
 /// Núcleo de estado e lógica compartilhado entre os daemons `IcedApp` e `LayerShellApp`.
-/// Armazena: `phase`, `mode`, `delay_secs`, `config`, `store`, `windows`, `outputs`, `wayland_binding`, `coordinator`, `frame`, `selection_delay`, `pending_selection`, `window_session`, `counted`, `live_boot`, `preselected`, `origin`, `after`, `pending_clipboard`, `is_wayland`, `uses_layershell`, `system_dark`, `capture_lock`, `prepared_recording`, `active_recording`, `recording_tray`, `recording_tray_rx`, `native_delay`, `native_bar`, `native_bar_rx`, `native_done`, `native_done_rx`, `native_editor`, `native_editor_rx`, `native_history`, `native_history_rx` | Principais métodos: `new`, `initial_iced_task`, `update_core`, `view_core`, `open_editor_window`, `open_history_window`, `open_error_window`, `current_dark_theme`
+/// Armazena: `phase`, `mode`, `delay_secs`, `config`, `store`, `windows`, `outputs`, `wayland_binding`, `coordinator`, `frame`, `selection_delay`, `pending_selection`, `window_session`, `counted`, `live_boot`, `preselected`, `origin`, `after`, `private`, `pending_clipboard`, `is_wayland`, `uses_layershell`, `system_dark`, `capture_lock`, `prepared_recording`, `active_recording`, `recording_tray`, `recording_tray_rx`, `native_delay`, `native_bar`, `native_bar_rx`, `native_done`, `native_done_rx`, `native_editor`, `native_editor_rx`, `native_history`, `native_history_rx` | Principais métodos: `new`, `initial_iced_task`, `update_core`, `view_core`, `open_editor_window`, `open_history_window`, `open_error_window`, `current_dark_theme`
 struct AppCore {
     phase: AppPhase,
     mode: CaptureMode,
@@ -511,6 +382,8 @@ struct AppCore {
     origin: EntryPoint,
     /// Destino escolhido na linha de comando.
     after: Option<AfterCapture>,
+    /// Modo privado efetivo desta execução.
+    private: bool,
     #[cfg(not(target_os = "linux"))]
     pending_clipboard: Arc<Mutex<Option<ClipboardJob>>>,
     is_wayland: bool,
@@ -579,6 +452,7 @@ impl AppCore {
             preselected: None,
             origin: EntryPoint::Window,
             after: None,
+            private: false,
             #[cfg(not(target_os = "linux"))]
             pending_clipboard,
             is_wayland,
@@ -1804,12 +1678,17 @@ impl AppCore {
     /// Grava a captura PNG no repositório local, agenda cópia na saída e atualiza clipboard em segundo plano.
     /// Input: `&mut self`, `png_bytes` (`Vec<u8>`) | Output: `true` se a cópia foi assumida
     fn copy_editor_png_task(&mut self, png_bytes: Vec<u8>) -> bool {
-        let snip_path = match self.store.save_png(&png_bytes) {
-            Ok(path) => path,
-            Err(err) => {
-                warn!(error = %err, "failed to save snip to local history; copying anyway");
-                PathBuf::new()
+        // Em modo privado nada é gravado em disco: a notificação sai sem arquivo.
+        let snip_path = if lx_snip_core::save_plan::history_write_allowed(true, self.private) {
+            match self.store.save_png(&png_bytes) {
+                Ok(path) => path,
+                Err(err) => {
+                    warn!(error = %err, "failed to save snip to local history; copying anyway");
+                    PathBuf::new()
+                }
             }
+        } else {
+            PathBuf::new()
         };
         #[cfg(not(target_os = "linux"))]
         {
@@ -2298,7 +2177,7 @@ impl AppCore {
     fn handle_captured_rgba(&mut self, rgba: Vec<u8>, width: u32, height: u32) -> Task<AppMessage> {
         // Também chamado pela seleção ao vivo, que não passa pelo coordenador.
         self.capture_lock = None;
-        let plan = delivery_plan(self.origin, self.after, &self.config);
+        let plan = delivery_plan(self.origin, self.after, &self.config, self.private);
         // Sem editor, a cópia precisa ter sido enfileirada; senão o editor abre.
         let mut queued = false;
         if plan.copy || plan.history {
@@ -3446,7 +3325,7 @@ fn main() {
     }
 
     #[cfg(target_os = "windows")]
-    if cli.tray && cli.mode.is_none() && cli.editor.is_none() && !cli.history {
+    if cli.tray && cli.mode.is_none() && cli.editor.is_none() && !cli.history && !cli.home {
         tray::run_resident_tray_and_hotkey();
         return;
     }
@@ -3458,7 +3337,7 @@ fn main() {
     recorder::cleanup_abandoned_recordings();
 
     let config = match load_or_default() {
-        Ok(c) => c,
+        Ok(c) => c.sanitized(),
         Err(err) => {
             warn!(error = %err, "failed to load config; using defaults");
             AppConfig::default()
@@ -3472,13 +3351,34 @@ fn main() {
         )
     });
 
-    let mode = cli
-        .mode
-        .map(CaptureMode::from)
-        .unwrap_or(config.default_mode);
-    let delay_secs = cli.delay.unwrap_or(config.default_delay_secs);
+    let launch_plan = match plan_launch(&cli.launch_args()) {
+        Ok(plan) => plan,
+        Err(err) => {
+            eprintln!("{err}");
+            std::process::exit(2);
+        }
+    };
+    let (overrides, entry) = match &launch_plan.intent {
+        LaunchIntent::Capture { overrides, entry } => (*overrides, *entry),
+        _ => (
+            LaunchOverrides {
+                private: launch_plan.private_override,
+                ..LaunchOverrides::default()
+            },
+            EntryDefaults::default(),
+        ),
+    };
+    let launch = resolve_launch(&overrides, &entry, &config);
+    let mode = launch.mode;
+    let delay_secs = launch.delay_secs;
+    let private = launch.private;
 
-    let is_capture_invocation = cli.editor.is_none() && !cli.history;
+    let is_capture_invocation = matches!(launch_plan.intent, LaunchIntent::Capture { .. });
+    // A tela inicial entra em 2B.10; enquanto isso o pedido é recusado com código 2.
+    if matches!(launch_plan.intent, LaunchIntent::Home) {
+        eprintln!("--home: a tela inicial ainda não está disponível nesta versão");
+        std::process::exit(2);
+    }
     let mut lock_guard = if is_capture_invocation {
         acquire_single_instance_lock()
     } else {
@@ -3491,11 +3391,15 @@ fn main() {
     let is_wayland = false;
 
     let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
-    let live = match resolve_live(cli.timing, is_wayland, &desktop, mode, delay_secs) {
+    let live = match resolve_live(launch.timing, is_wayland, &desktop, mode, delay_secs) {
         Ok(live) => live && is_capture_invocation,
-        Err(err) => {
+        Err(err) if overrides.timing.is_some() && is_capture_invocation => {
             eprintln!("{err}");
             std::process::exit(2);
+        }
+        Err(err) => {
+            warn!(error = %err, "ao vivo das preferências indisponível; usando congelado");
+            false
         }
     };
     // A seleção ao vivo acontece antes da interface; o recorte segue o fluxo normal.
@@ -3545,28 +3449,24 @@ fn main() {
     #[cfg(not(target_os = "linux"))]
     let _ = live;
 
-    let origin = if cli.quick {
-        EntryPoint::Quick
-    } else {
-        EntryPoint::Window
-    };
-    let after = cli.after.map(AfterCapture::from);
+    let origin = launch.origin;
+    let after = overrides.after;
 
     let system_dark = native_ui::detect_system_dark_theme();
-    let initial_phase = if let Some(path) = &cli.editor {
-        let loaded = if path.as_os_str() == "-" {
-            editor_from_reader(std::io::stdin().lock())
-        } else {
-            EditorState::from_png_file(path)
-        };
-        match loaded {
-            Ok(ed) => AppPhase::Editor(ed.with_theme(UiTheme::from_dark(system_dark))),
-            Err(err) => AppPhase::Error(err),
+    let initial_phase = match &launch_plan.intent {
+        LaunchIntent::Editor(path) => {
+            let loaded = if path.as_os_str() == "-" {
+                editor_from_reader(std::io::stdin().lock())
+            } else {
+                EditorState::from_png_file(path)
+            };
+            match loaded {
+                Ok(ed) => AppPhase::Editor(ed.with_theme(UiTheme::from_dark(system_dark))),
+                Err(err) => AppPhase::Error(err),
+            }
         }
-    } else if cli.history {
-        AppPhase::History(HistoryState::new(store.clone()))
-    } else {
-        AppPhase::Capturing
+        LaunchIntent::History => AppPhase::History(HistoryState::new(store.clone())),
+        LaunchIntent::Home | LaunchIntent::Capture { .. } => AppPhase::Capturing,
     };
 
     #[cfg(not(target_os = "linux"))]
@@ -3595,6 +3495,7 @@ fn main() {
             );
             core.origin = origin;
             core.after = after;
+            core.private = private;
             core.uses_layershell = true;
             let res = iced_layershell::build_pattern::daemon(
                 LayerShellApp::namespace,
@@ -3644,6 +3545,7 @@ fn main() {
         core.live_boot = live_boot.take();
         core.origin = origin;
         core.after = after;
+        core.private = private;
         let res = iced::daemon(IcedApp::title, IcedApp::update, IcedApp::view)
             .theme(IcedApp::theme)
             .subscription(IcedApp::subscription)
@@ -3688,6 +3590,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::CliMode;
 
     /// Monta um `AppCore` com trava própria, sem abrir janelas.
     /// Input: modo de captura | Output: núcleo em `Capturing`.
@@ -3765,33 +3668,59 @@ mod tests {
             auto_copy: false,
             ..AppConfig::default()
         };
-        let window = delivery_plan(EntryPoint::Window, None, &config);
+        let window = delivery_plan(EntryPoint::Window, None, &config, false);
         assert!(window.edit && !window.copy);
-        let quick = delivery_plan(EntryPoint::Quick, None, &config);
+        let quick = delivery_plan(EntryPoint::Quick, None, &config, false);
         assert!(quick.copy && !quick.edit);
-        let both = delivery_plan(EntryPoint::Quick, Some(AfterCapture::CopyEdit), &config);
+        let both = delivery_plan(
+            EntryPoint::Quick,
+            Some(AfterCapture::CopyEdit),
+            &config,
+            false,
+        );
         assert!(both.copy && both.edit);
 
         let prefers_copy = AppConfig {
             after_capture: Some(AfterCapture::Copy),
             ..config
         };
-        let window = delivery_plan(EntryPoint::Window, None, &prefers_copy);
+        let window = delivery_plan(EntryPoint::Window, None, &prefers_copy, false);
         assert!(window.copy && !window.edit);
-        let chosen = delivery_plan(EntryPoint::Window, Some(AfterCapture::Edit), &prefers_copy);
+        let chosen = delivery_plan(
+            EntryPoint::Window,
+            Some(AfterCapture::Edit),
+            &prefers_copy,
+            false,
+        );
         assert!(chosen.edit && !chosen.copy);
+
+        let cfg = AppConfig {
+            save_original_to_history: true,
+            ..AppConfig::default()
+        };
+        assert!(!delivery_plan(EntryPoint::Window, None, &cfg, true).history);
+        assert!(delivery_plan(EntryPoint::Window, None, &cfg, false).history);
     }
 
     #[test]
     fn live_timing_is_explicit_and_never_silently_replaced() {
         let ok = |timing| resolve_live(timing, true, "ubuntu:GNOME", CaptureMode::Rect, 0);
-        assert_eq!(ok(CliTiming::Live), Ok(true));
-        assert_eq!(ok(CliTiming::Auto), Ok(false));
-        assert_eq!(ok(CliTiming::Frozen), Ok(false));
-        assert!(resolve_live(CliTiming::Live, false, "GNOME", CaptureMode::Rect, 0).is_err());
-        assert!(resolve_live(CliTiming::Live, true, "KDE", CaptureMode::Rect, 0).is_err());
-        assert!(resolve_live(CliTiming::Live, true, "GNOME", CaptureMode::Rect, 3).is_err());
-        assert!(resolve_live(CliTiming::Live, true, "GNOME", CaptureMode::Window, 0).is_err());
+        assert_eq!(ok(TimingPreference::Live), Ok(true));
+        assert_eq!(ok(TimingPreference::Auto), Ok(false));
+        assert_eq!(ok(TimingPreference::Frozen), Ok(false));
+        assert!(
+            resolve_live(TimingPreference::Live, false, "GNOME", CaptureMode::Rect, 0).is_err()
+        );
+        assert!(resolve_live(TimingPreference::Live, true, "KDE", CaptureMode::Rect, 0).is_err());
+        assert!(resolve_live(TimingPreference::Live, true, "GNOME", CaptureMode::Rect, 3).is_err());
+        assert!(resolve_live(
+            TimingPreference::Live,
+            true,
+            "GNOME",
+            CaptureMode::Window,
+            0
+        )
+        .is_err());
     }
 
     #[test]
