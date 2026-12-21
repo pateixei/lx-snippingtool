@@ -1,6 +1,6 @@
 //! Módulo: `main`
 //! Objetivos: Ponto de entrada do binário `lx-snippingtool`, gerenciando parsing de CLI, trava de instância única, despacho entre runners (`iced::daemon` no X11/GNOME/Windows e `iced_layershell` no KDE/wlroots), integração opcional com GTK4/Libadwaita no Linux, bandeja/atalho global (`--tray`), abertura de pasta salva execução dos efeitos do coordenador de captura congelada e manutenção de clipboard/notificação pós-saída.
-//! Principais itens: o módulo `cli` (argumentos de linha de comando), `delivery_plan`, `editor_from_reader`, `resolve_live`, `FrozenFrame`, `try_capture_lock`, `AppPhase`, `AppMessage`, `AppCore`, `IcedApp`, `LayerShellApp` (Linux), `open_saved_folder` e `main`
+//! Principais itens: o módulo `cli` (argumentos de linha de comando), `delivery_plan`, `editor_from_reader`, `resolve_live`, `FrozenFrame`, `try_capture_lock`, `spawn_capture`, `AppPhase`, `AppMessage`, `AppCore`, `IcedApp`, `LayerShellApp` (Linux), `open_saved_folder` e `main`
 //! Última alteração: 2026-12-21
 
 #![cfg_attr(
@@ -22,7 +22,9 @@ mod editor;
 mod history_view;
 #[cfg(target_os = "linux")]
 mod holder;
+mod home_view;
 mod icons;
+mod image_sources;
 #[cfg(target_os = "linux")]
 mod live_bar;
 #[cfg(target_os = "linux")]
@@ -39,6 +41,7 @@ use std::fs::{File, OpenOptions};
 #[cfg(target_os = "linux")]
 use std::os::fd::AsFd;
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 #[cfg(not(target_os = "linux"))]
 use std::sync::Mutex;
@@ -61,6 +64,7 @@ use lx_snip_core::config::{load_or_default, AppConfig, CaptureMode, TimingPrefer
 use lx_snip_core::delivery::{resolve, AfterCapture, DeliveryPlan, DeliveryRequest, EntryPoint};
 use lx_snip_core::export::{encode_rgba, render_and_export, ExportFormat};
 use lx_snip_core::flow::{CaptureCoordinator, CaptureEffect, CaptureEvent, CaptureRequest};
+use lx_snip_core::home::{recent_items, MAX_RECENTS};
 use lx_snip_core::launch::{plan_launch, LaunchIntent};
 use lx_snip_core::platform::{CaptureBackend, CapturedImage, OutputGeometry, WindowBounds};
 use lx_snip_core::scene::Point;
@@ -85,6 +89,7 @@ use crate::cli::Cli;
 use crate::clipboard::AutoClipboardBackend;
 use crate::editor::{pick_color_via_system, EditorAction, EditorMessage, EditorState, UiTheme};
 use crate::history_view::{HistoryAction, HistoryMessage, HistoryState};
+use crate::home_view::{HomeEffect, HomeScreen, HomeViewMessage};
 use crate::overlay::{OverlayMessage, OverlayOutcome, OverlayState};
 use crate::recorder::{ActiveRecording, PreparedRecording};
 use crate::tray::{RecordingTrayHandle, TrayRecordingCmd};
@@ -212,7 +217,7 @@ impl std::fmt::Debug for RecordingSessionBundle {
 }
 
 /// Identificador lógico do papel de cada janela aberta pelos daemons `iced` ou `iced_layershell`.
-/// Armazena: variantes `DelayPill`, `Overlay`, `Editor`, `History`, `RecordingToast`, `RecordingBar`, `RecordingDone` e `Error` | Principais métodos: nenhum (marcador `WindowInfoMarker` no Linux).
+/// Armazena: variantes `DelayPill`, `Overlay`, `Editor`, `History`, `Home`, `RecordingToast`, `RecordingBar`, `RecordingDone` e `Error` | Principais métodos: nenhum (marcador `WindowInfoMarker` no Linux).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(target_os = "linux", derive(WindowInfoMarker))]
 enum WindowInfo {
@@ -220,6 +225,7 @@ enum WindowInfo {
     Overlay(Option<OutputGeometryKey>),
     Editor,
     History,
+    Home,
     RecordingToast,
     RecordingBar,
     RecordingDone,
@@ -233,8 +239,8 @@ struct OutputGeometryKey {
     name: String,
 }
 
-/// Máquina de estados de alto nível da aplicação cobrindo atraso, overlay, contagem, gravação, saída, editor e histórico.
-/// Armazena: variantes `DelayPill`, `Capturing`, `Overlay`, `StartingRecording`, `RecordingCountdown`, `Recording`, `RecordingDone`, `Exiting`, `Editor`, `History` e `Error` | Principais métodos: nenhum (estado da aplicação)
+/// Máquina de estados de alto nível da aplicação cobrindo atraso, overlay, contagem, gravação, saída, editor, histórico e tela inicial.
+/// Armazena: variantes `DelayPill`, `Capturing`, `Overlay`, `StartingRecording`, `RecordingCountdown`, `Recording`, `RecordingDone`, `Exiting`, `Editor`, `History`, `Home` e `Error` | Principais métodos: nenhum (estado da aplicação)
 #[derive(Debug, Clone)]
 enum AppPhase {
     DelayPill {
@@ -264,11 +270,13 @@ enum AppPhase {
     Exiting,
     Editor(EditorState),
     History(HistoryState),
+    /// Tela inicial com o painel de Ajustes opcional.
+    Home(Box<HomeScreen>),
     Error(String),
 }
 
 /// Eventos e comandos assíncronos trafegados no barramento central de mensagens `AppCore`.
-/// Armazena: eventos de captura, overlay, editor, histórico, contagem, gravação, bandeja, janelas nativas GTK4, diálogos e encerramento | Principais métodos: nenhum (enumeração de mensagens)
+/// Armazena: eventos de captura, overlay, editor, histórico, tela inicial, contagem, gravação, bandeja, janelas nativas GTK4, diálogos e encerramento | Principais métodos: nenhum (enumeração de mensagens)
 #[derive(Debug, Clone)]
 enum AppMessage {
     DelayTick,
@@ -292,6 +300,10 @@ enum AppMessage {
     Overlay(OverlayMessage),
     Editor(EditorMessage),
     History(HistoryMessage),
+    /// Mensagens da tela inicial e do painel de Ajustes.
+    Home(HomeViewMessage),
+    /// Falha ao disparar a captura a partir da tela inicial.
+    HomeSpawnFailed(String),
     RecordingPrepared(Result<SharedPreparedRecording, String>),
     RecordingCountdownTick,
     RecordingStarted(Result<RecordingSessionBundle, String>),
@@ -523,6 +535,9 @@ impl AppCore {
                 return self.open_editor_window(editor);
             }
         }
+        if matches!(self.phase, AppPhase::Home(_)) {
+            return self.open_home_window();
+        }
         if matches!(self.phase, AppPhase::History(_)) {
             return self.open_history_window();
         }
@@ -547,6 +562,7 @@ impl AppCore {
             AppPhase::DelayPill { .. }
             | AppPhase::Editor(_)
             | AppPhase::History(_)
+            | AppPhase::Home(_)
             | AppPhase::Overlay(_)
             | AppPhase::StartingRecording
             | AppPhase::RecordingCountdown { .. }
@@ -1000,6 +1016,80 @@ impl AppCore {
                     }
                     None => Task::none(),
                 }
+            }
+            AppMessage::Home(msg) => {
+                let AppPhase::Home(screen) = &mut self.phase else {
+                    return Task::none();
+                };
+                let stamp = home_stamp();
+                match screen.update(msg, &stamp) {
+                    Some(HomeEffect::StartCapture(args)) => {
+                        // A fase precisa sair antes de fechar as janelas, para o `WindowClosed`
+                        // final não encerrar o app antes do disparo do processo filho.
+                        self.phase = AppPhase::Exiting;
+                        let close = self.close_all_windows_task();
+                        let spawn = Task::perform(
+                            async move {
+                                tokio::time::sleep(Duration::from_millis(250)).await;
+                                spawn_capture(&args)
+                            },
+                            |res| match res {
+                                Ok(()) => AppMessage::FinishExit,
+                                Err(err) => AppMessage::HomeSpawnFailed(err),
+                            },
+                        );
+                        Task::batch([close, spawn])
+                    }
+                    Some(HomeEffect::PickFile) => {
+                        Task::perform(image_sources::pick_image_file(), |res| {
+                            AppMessage::Home(HomeViewMessage::FilePicked(res))
+                        })
+                    }
+                    Some(HomeEffect::PickSaveDir) => {
+                        Task::perform(image_sources::pick_folder(), |res| {
+                            AppMessage::Home(HomeViewMessage::SaveDirPicked(res))
+                        })
+                    }
+                    Some(HomeEffect::Paste) => {
+                        Task::perform(image_sources::read_clipboard_image(), |res| {
+                            AppMessage::Home(HomeViewMessage::ImageLoaded(res))
+                        })
+                    }
+                    Some(HomeEffect::LoadFile(path)) => {
+                        Task::perform(image_sources::read_image_file(path), |res| {
+                            AppMessage::Home(HomeViewMessage::ImageLoaded(res))
+                        })
+                    }
+                    Some(HomeEffect::OpenImage(img)) => self.open_editor_window(
+                        EditorState::new(img.rgba, img.width, img.height)
+                            .with_theme(UiTheme::from_dark(self.system_dark)),
+                    ),
+                    Some(HomeEffect::OpenHistory) => self.open_history_window(),
+                    Some(HomeEffect::SaveConfig(cfg)) => Task::perform(
+                        async move {
+                            tokio::task::spawn_blocking(move || {
+                                lx_snip_core::config::save_atomic(&cfg)
+                                    .map(|()| cfg)
+                                    .map_err(|e| e.to_string())
+                            })
+                            .await
+                            .map_err(|e| e.to_string())
+                            .and_then(|res| res)
+                        },
+                        |res| AppMessage::Home(HomeViewMessage::SettingsSaved(res)),
+                    ),
+                    Some(HomeEffect::ConfigChanged(cfg)) => {
+                        self.system_dark = cfg
+                            .theme
+                            .resolve_dark(native_ui::detect_system_dark_theme());
+                        self.config = cfg;
+                        Task::none()
+                    }
+                    None => Task::none(),
+                }
+            }
+            AppMessage::HomeSpawnFailed(err) => {
+                self.open_error_window(format!("Não foi possível iniciar a captura: {err}"))
             }
             AppMessage::NativeHistoryEvent(Some(ev)) => {
                 if !matches!(self.phase, AppPhase::History(_)) {
@@ -1774,6 +1864,23 @@ impl AppCore {
             ..Default::default()
         });
         self.windows.insert(id, WindowInfo::History);
+        Task::batch([close_old, open_task.discard()])
+    }
+
+    /// Abre a janela Iced da tela inicial com a fase já em `AppPhase::Home`.
+    /// Input: `&mut self` | Output: tarefa que fecha as janelas velhas e abre a nova janela.
+    ///
+    /// A fase não é alterada aqui: quem chama já pôs `AppCore::phase` em `AppPhase::Home`.
+    fn open_home_window(&mut self) -> Task<AppMessage> {
+        self.close_native_editor();
+        self.close_native_history();
+        let close_old = self.close_all_windows_task();
+        let (id, open_task) = iced::window::open(iced::window::Settings {
+            size: Size::new(720.0, 560.0),
+            decorations: true,
+            ..Default::default()
+        });
+        self.windows.insert(id, WindowInfo::Home);
         Task::batch([close_old, open_task.discard()])
     }
 
@@ -2568,6 +2675,7 @@ impl AppCore {
                 .into(),
             AppPhase::Editor(editor) => editor.view().map(AppMessage::Editor),
             AppPhase::History(history) => history.view().map(AppMessage::History),
+            AppPhase::Home(screen) => screen.view().map(AppMessage::Home),
             AppPhase::Error(err) => container(
                 Column::new()
                     .push(text(format!("Error: {err}")).size(14))
@@ -3042,6 +3150,7 @@ impl IcedApp {
     fn title(&self, id: iced::window::Id) -> String {
         match self.core.windows.get(&id) {
             Some(WindowInfo::History) => "Histórico — LX Snipping Tool".to_string(),
+            Some(WindowInfo::Home) => "Captura de tela — LX Snipping Tool".to_string(),
             Some(WindowInfo::RecordingBar) => "Gravando tela".to_string(),
             Some(WindowInfo::RecordingToast) => "Iniciando gravação".to_string(),
             _ => "LX Snipping Tool".to_string(),
@@ -3291,6 +3400,39 @@ fn install_windows_shortcut() -> Result<(), String> {
     Ok(())
 }
 
+/// Inicia uma captura em outro processo deste mesmo executável.
+/// Input: `args` com os argumentos de `capture_command_args` | Output: `Ok(())` quando o processo
+/// filho foi criado, ou a mensagem do erro.
+///
+/// O `Child` é descartado de propósito: o filho continua depois de este processo sair, e a
+/// entrada padrão é nula para não segurar o terminal do chamador.
+fn spawn_capture(args: &[String]) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    Command::new(exe)
+        .args(args)
+        .stdin(Stdio::null())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Data e hora usadas pela prévia do nome de arquivo na tela inicial.
+/// Input: nenhum | Output: `Stamp` no fuso local no Linux e em UTC nas demais plataformas.
+fn home_stamp() -> lx_snip_core::settings::Stamp {
+    #[cfg(target_os = "linux")]
+    {
+        local_clock::now_stamp()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+            .unwrap_or(0);
+        lx_snip_core::save_plan::stamp_from_unix(now, 0)
+    }
+}
+
 /// Ponto de entrada principal que inicializa telemetria, interpreta CLI, executa o daemon gráfico e mantém clipboard pós-saída.
 /// Input: nenhum | Output: `()` (ou término via `std::process::exit` em erro fatal)
 fn main() {
@@ -3386,11 +3528,6 @@ fn main() {
     let private = launch.private;
 
     let is_capture_invocation = matches!(launch_plan.intent, LaunchIntent::Capture { .. });
-    // A tela inicial entra em 2B.10; enquanto isso o pedido é recusado com código 2.
-    if matches!(launch_plan.intent, LaunchIntent::Home) {
-        eprintln!("--home: a tela inicial ainda não está disponível nesta versão");
-        std::process::exit(2);
-    }
     let mut lock_guard = if is_capture_invocation {
         acquire_single_instance_lock()
     } else {
@@ -3480,7 +3617,16 @@ fn main() {
             }
         }
         LaunchIntent::History => AppPhase::History(HistoryState::new(store.clone())),
-        LaunchIntent::Home | LaunchIntent::Capture { .. } => AppPhase::Capturing,
+        LaunchIntent::Home => {
+            let entries = store.list().unwrap_or_default();
+            let recents = recent_items(&entries, std::time::SystemTime::now(), MAX_RECENTS);
+            AppPhase::Home(Box::new(HomeScreen::new(
+                &config,
+                launch_plan.private_override,
+                recents,
+            )))
+        }
+        LaunchIntent::Capture { .. } => AppPhase::Capturing,
     };
 
     #[cfg(not(target_os = "linux"))]
