@@ -1,7 +1,7 @@
 //! Módulo: `main`
 //! Objetivos: Ponto de entrada do binário `lx-snippingtool`, gerenciando parsing de CLI, trava de instância única, despacho entre runners (`iced::daemon` no X11/GNOME/Windows e `iced_layershell` no KDE/wlroots), integração opcional com GTK4/Libadwaita no Linux, bandeja/atalho global (`--tray`), abertura de pasta salva execução dos efeitos do coordenador de captura congelada e manutenção de clipboard/notificação pós-saída.
 //! Principais itens: `Cli`, `CliTiming`, `CliAfter`, `delivery_plan`, `editor_from_reader`, `resolve_live`, `FrozenFrame`, `try_capture_lock`, `AppPhase`, `AppMessage`, `AppCore`, `IcedApp`, `LayerShellApp` (Linux), `open_saved_folder` e `main`
-//! Última alteração: 2026-12-19
+//! Última alteração: 2026-12-20
 
 #![cfg_attr(
     all(target_os = "windows", not(debug_assertions)),
@@ -463,6 +463,7 @@ struct LiveBoot {
     delay_secs: u8,
     mode: CaptureMode,
     selection: Option<Selection>,
+    record: Option<(recorder::RecordingTarget, bool, bool)>,
 }
 
 /// Quadro congelado e o que o seletor precisa saber sobre a fonte.
@@ -595,6 +596,35 @@ impl AppCore {
         }
     }
 
+    /// Prepara a gravação do alvo escolhido e entra na fase de início.
+    /// Input: alvo e opções de áudio | Output: tarefa que entrega `RecordingPrepared`.
+    fn start_recording(
+        &mut self,
+        target: recorder::RecordingTarget,
+        with_system_audio: bool,
+        with_mic: bool,
+    ) -> Task<AppMessage> {
+        self.phase = AppPhase::StartingRecording;
+        let is_wayland = self.is_wayland;
+        let wayland_binding = Clone::clone(&self.wayland_binding);
+        Task::perform(
+            async move {
+                let rec = recorder::prepare_recording(
+                    is_wayland,
+                    target,
+                    with_system_audio,
+                    with_mic,
+                    wayland_binding.as_ref(),
+                )
+                .await?;
+                Ok(SharedPreparedRecording(Arc::new(tokio::sync::Mutex::new(
+                    Some(rec),
+                ))))
+            },
+            AppMessage::RecordingPrepared,
+        )
+    }
+
     /// Dispara as janelas e tarefas assíncronas iniciais ao subir o runner `iced::daemon`.
     /// Input: `&mut self` | Output: `Task<AppMessage>` de boot
     fn initial_iced_task(&mut self) -> Task<AppMessage> {
@@ -621,6 +651,9 @@ impl AppCore {
             return self.handle_captured_rgba(image.rgba, image.width, image.height);
         }
         if let Some(boot) = self.live_boot.take() {
+            if let Some((target, with_system_audio, with_mic)) = boot.record {
+                return self.start_recording(target, with_system_audio, with_mic);
+            }
             self.mode = boot.mode;
             self.selection_delay = boot.delay_secs;
             let task = self.begin_capture(boot.delay_secs);
@@ -845,26 +878,8 @@ impl AppCore {
                         let release = self.dispatch(CaptureEvent::Cancel);
                         self.frame = None;
                         let close_old = self.close_all_windows_task();
-                        self.phase = AppPhase::StartingRecording;
-                        let is_wayland = self.is_wayland;
-                        #[allow(clippy::clone_on_copy)]
-                        let wayland_binding = self.wayland_binding.clone();
-                        let prepare_task = Task::perform(
-                            async move {
-                                let rec = recorder::prepare_recording(
-                                    is_wayland,
-                                    target,
-                                    with_system_audio,
-                                    with_mic,
-                                    wayland_binding.as_ref(),
-                                )
-                                .await?;
-                                Ok(SharedPreparedRecording(Arc::new(tokio::sync::Mutex::new(
-                                    Some(rec),
-                                ))))
-                            },
-                            AppMessage::RecordingPrepared,
-                        );
+                        let prepare_task =
+                            self.start_recording(target, with_system_audio, with_mic);
                         Task::batch([release, close_old, prepare_task])
                     }
                     Some(OverlayOutcome::Cancelled) => {
@@ -3490,11 +3505,23 @@ fn main() {
                         delay_secs,
                         mode,
                         selection: Some(selection),
+                        record: None,
                     },
                     capture_live::Handoff::Window { delay_secs } => LiveBoot {
                         delay_secs,
                         mode: CaptureMode::Window,
                         selection: None,
+                        record: None,
+                    },
+                    capture_live::Handoff::Record {
+                        target,
+                        with_system_audio,
+                        with_mic,
+                    } => LiveBoot {
+                        delay_secs: 0,
+                        mode,
+                        selection: None,
+                        record: Some((target, with_system_audio, with_mic)),
                     },
                 });
             }

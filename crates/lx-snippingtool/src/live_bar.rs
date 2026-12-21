@@ -1,8 +1,8 @@
 //! Módulo: `live_bar`
 //! Objetivos: Barra de ferramentas da seleção ao vivo, desenhada como SVG (mesmos ícones do seletor
 //! congelado) em um buffer da superfície Wayland nativa: disposição, clique e atraso.
-//! Principais itens: `BarAction`, `LiveBar`
-//! Última alteração: 2026-12-19
+//! Principais itens: `BarAction`, `ToolMode`, `LiveBar`
+//! Última alteração: 2026-12-20
 
 use std::sync::Arc;
 
@@ -27,8 +27,10 @@ const MIN_WIDTH: f32 = 470.0;
 /// Principais métodos: nenhum (tipo de dados).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BarAction {
-    /// Modo retângulo, o único que se seleciona arrastando.
+    /// Modo retângulo: arraste uma área.
     Rect,
+    /// Modo laço: desenhe um contorno livre.
+    Lasso,
     /// Escolha de janela pelo sistema.
     Window,
     /// Captura a tela inteira.
@@ -37,8 +39,32 @@ pub enum BarAction {
     ToggleDelayMenu,
     /// Marca o atraso, contado depois da seleção.
     SetDelay(u8),
+    /// Abre ou fecha o menu de gravação.
+    ToggleRecordMenu,
+    /// Grava uma área escolhida arrastando.
+    RecordRect,
+    /// Grava a tela inteira.
+    RecordFull,
+    /// Grava uma janela escolhida pelo sistema.
+    RecordWindow,
+    /// Liga ou desliga o áudio do sistema na gravação.
+    ToggleAudio,
+    /// Liga ou desliga o microfone na gravação.
+    ToggleMic,
     /// Cancela a captura.
     Close,
+}
+
+/// Gesto que o arrasto na tela executa.
+/// Armazena: variantes `Rect`, `Lasso` e `RecordRect` | Principais métodos: nenhum (tipo de dados).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolMode {
+    /// Arrasto retangular para uma imagem.
+    Rect,
+    /// Contorno livre para uma imagem.
+    Lasso,
+    /// Arrasto retangular para um vídeo.
+    RecordRect,
 }
 
 /// Botão já posicionado.
@@ -52,12 +78,20 @@ struct Button {
 }
 
 /// Estado e desenho da barra da seleção ao vivo.
-/// Armazena: atraso marcado, menu aberto e fontes do sistema | Principais métodos: `hit`, `apply`, `draw`.
+/// Armazena: gesto, atraso, menus, áudio da gravação e fontes do sistema | Principais métodos: `hit`, `apply`, `draw`.
 pub struct LiveBar {
     /// Segundos contados depois da seleção.
     pub delay_secs: u8,
     /// Indica o menu de atraso aberto.
     pub menu: bool,
+    /// Gesto do arrasto.
+    pub mode: ToolMode,
+    /// Indica o menu de gravação aberto.
+    pub record_menu: bool,
+    /// Grava o áudio do sistema.
+    pub audio: bool,
+    /// Grava o microfone.
+    pub mic: bool,
     fonts: Arc<usvg::fontdb::Database>,
 }
 
@@ -70,6 +104,10 @@ impl LiveBar {
         Self {
             delay_secs: 0,
             menu: false,
+            mode: ToolMode::Rect,
+            record_menu: false,
+            audio: true,
+            mic: false,
             fonts: Arc::new(fonts),
         }
     }
@@ -88,34 +126,49 @@ impl LiveBar {
             icon,
             active,
         };
+        let rect_mode = |mode| self.mode == mode;
         let mut rows = vec![vec![
             button(
-                118.0,
+                112.0,
                 BarAction::Rect,
                 "Retângulo",
                 Some(icons::ICON_RECT),
-                true,
+                rect_mode(ToolMode::Rect),
             ),
             button(
-                102.0,
+                84.0,
+                BarAction::Lasso,
+                "Laço",
+                Some(icons::ICON_FREEFORM),
+                rect_mode(ToolMode::Lasso),
+            ),
+            button(
+                98.0,
                 BarAction::Window,
                 "Janela…",
                 Some(icons::ICON_WINDOW),
                 false,
             ),
             button(
-                124.0,
+                122.0,
                 BarAction::Full,
                 "Tela inteira",
                 Some(icons::ICON_FULLSCREEN),
                 false,
             ),
             button(
-                146.0,
+                140.0,
                 BarAction::ToggleDelayMenu,
                 &delay_label,
                 Some(icons::ICON_DELAY),
                 self.menu,
+            ),
+            button(
+                124.0,
+                BarAction::ToggleRecordMenu,
+                "Gravar tela",
+                Some(icons::ICON_RECORD),
+                self.record_menu || rect_mode(ToolMode::RecordRect),
             ),
             button(34.0, BarAction::Close, "", Some(icons::ICON_CLOSE), false),
         ]];
@@ -130,6 +183,20 @@ impl LiveBar {
                     })
                     .collect(),
             );
+        } else if self.record_menu {
+            rows.push(vec![
+                button(110.0, BarAction::RecordFull, "Tela inteira", None, false),
+                button(96.0, BarAction::RecordWindow, "Janela…", None, false),
+                button(96.0, BarAction::RecordRect, "Retângulo", None, false),
+                button(
+                    122.0,
+                    BarAction::ToggleAudio,
+                    "Som do sistema",
+                    None,
+                    self.audio,
+                ),
+                button(100.0, BarAction::ToggleMic, "Microfone", None, self.mic),
+            ]);
         }
         let row_width =
             |row: &Vec<Button>| row.iter().map(|b| b.area.width + GAP).sum::<f32>() - GAP;
@@ -168,13 +235,38 @@ impl LiveBar {
     /// Input: ação | Output: `Some` quando a ação precisa sair da barra (janela, tela ou fechar).
     pub fn apply(&mut self, action: BarAction) -> Option<BarAction> {
         match action {
-            BarAction::Rect => self.menu = false,
-            BarAction::ToggleDelayMenu => self.menu = !self.menu,
+            BarAction::Rect | BarAction::Lasso => {
+                self.mode = if action == BarAction::Rect {
+                    ToolMode::Rect
+                } else {
+                    ToolMode::Lasso
+                };
+                self.menu = false;
+                self.record_menu = false;
+            }
+            BarAction::ToggleDelayMenu => {
+                self.menu = !self.menu;
+                self.record_menu = false;
+            }
+            BarAction::ToggleRecordMenu => {
+                self.record_menu = !self.record_menu;
+                self.menu = false;
+            }
+            BarAction::RecordRect => {
+                self.mode = ToolMode::RecordRect;
+                self.record_menu = false;
+            }
+            BarAction::ToggleAudio => self.audio = !self.audio,
+            BarAction::ToggleMic => self.mic = !self.mic,
             BarAction::SetDelay(secs) => {
                 self.delay_secs = secs;
                 self.menu = false;
             }
-            BarAction::Window | BarAction::Full | BarAction::Close => return Some(action),
+            BarAction::Window
+            | BarAction::Full
+            | BarAction::RecordFull
+            | BarAction::RecordWindow
+            | BarAction::Close => return Some(action),
         }
         None
     }
@@ -184,6 +276,19 @@ impl LiveBar {
     fn hint(&self) -> String {
         if self.menu {
             "A contagem começa depois que você escolher o que capturar".to_string()
+        } else if self.record_menu {
+            "Escolha o que gravar".to_string()
+        } else if self.mode == ToolMode::RecordRect {
+            "Arraste a área a gravar · Esc cancela".to_string()
+        } else if self.mode == ToolMode::Lasso {
+            if self.delay_secs > 0 {
+                format!(
+                    "Desenhe o contorno · captura {} s depois · Esc cancela",
+                    self.delay_secs
+                )
+            } else {
+                "Desenhe o contorno · Esc cancela".to_string()
+            }
         } else if self.delay_secs > 0 {
             format!(
                 "Arraste para selecionar · captura {} s depois · Esc cancela",
@@ -321,6 +426,27 @@ mod tests {
         assert_eq!(bar.apply(BarAction::Full), Some(BarAction::Full));
         assert_eq!(bar.hit(1000, Point::new(500.0, 500.0)), None);
         assert_eq!(bar.hit(1000, Point::new(500.0, TOP + 1.0)), Some(None));
+    }
+
+    #[test]
+    fn modes_and_record_menu_work_together() {
+        let mut bar = LiveBar::new();
+        assert_eq!(bar.apply(BarAction::Lasso), None);
+        assert_eq!(bar.mode, ToolMode::Lasso);
+        assert_eq!(bar.apply(BarAction::ToggleRecordMenu), None);
+        assert!(bar.record_menu && !bar.menu);
+        let rect = center(&bar, BarAction::RecordRect);
+        assert_eq!(bar.hit(1000, rect), Some(Some(BarAction::RecordRect)));
+        assert_eq!(bar.apply(BarAction::ToggleMic), None);
+        assert!(bar.mic && bar.audio);
+        assert_eq!(bar.apply(BarAction::RecordRect), None);
+        assert_eq!((bar.mode, bar.record_menu), (ToolMode::RecordRect, false));
+        assert_eq!(
+            bar.apply(BarAction::RecordFull),
+            Some(BarAction::RecordFull)
+        );
+        assert_eq!(bar.apply(BarAction::ToggleDelayMenu), None);
+        assert!(bar.menu && !bar.record_menu);
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //! Objetivos: Seleção retangular experimental, com barra de ferramentas (`live_bar`), sobre o desktop ao vivo no GNOME Wayland (`--timing live`), em superfície Wayland nativa (`xdg-shell`, ARGB8888), aceitando apenas um quadro do `ScreenCast` comprovadamente sem o seletor; `--prototype-live` imprime a medição. A captura padrão continua congelada.
 //! Principais itens: `capture`, `run`, `App`, `Handoff`, `LiveOutcome`, `Shared`, `Report`, `contamination`, `unchanged_fraction`, `blackened_fraction`, `locate_marker`, `surface_viewport`, `selection_pixels`, `draw_outline`, `draw_label`
 //! Observação: usa janela maximizada porque o GNOME pinta preto atrás de janelas em tela cheia.
-//! Última alteração: 2026-12-19
+//! Última alteração: 2026-12-20
 
 use std::fs::{self, File};
 use std::os::fd::{AsFd, OwnedFd};
@@ -34,7 +34,8 @@ use crate::capture_wayland::{
     extract_and_convert_spa_frame, open_screencast_session_with_options, screen_format_pod,
 };
 use crate::capture_x11::create_anonymous_shm_file;
-use crate::live_bar::{BarAction, LiveBar};
+use crate::live_bar::{BarAction, LiveBar, ToolMode};
+use crate::recorder::RecordingTarget;
 
 /// Cor do seletor em BGRA pré-multiplicado, como o `wl_shm` `Argb8888` espera em little-endian.
 const MARKER_BGRA: [u8; 4] = [0, 255, 0, 255];
@@ -294,6 +295,45 @@ fn draw_outline(pixels: &mut [u8], size: (u32, u32), x: (u32, u32), y: (u32, u32
     }
 }
 
+/// Menor e maior ponto de um traçado.
+/// Input: traçado não vazio | Output: `(canto mínimo, canto máximo)`.
+fn path_bounds(path: &[Point]) -> (Point, Point) {
+    let mut min = Point::new(f32::MAX, f32::MAX);
+    let mut max = Point::new(f32::MIN, f32::MIN);
+    for point in path {
+        min = Point::new(min.x.min(point.x), min.y.min(point.y));
+        max = Point::new(max.x.max(point.x), max.y.max(point.y));
+    }
+    (min, max)
+}
+
+/// Desenha o traçado do laço em branco pontilhado, fechando o contorno até o ponto inicial.
+/// Input: buffer BGRA, tamanho do buffer e vértices | Output: efeito no buffer.
+fn draw_path(pixels: &mut [u8], size: (u32, u32), path: &[Point]) {
+    let mut step = 0u32;
+    let closing = path.first().zip(path.last()).map(|(a, b)| (*b, *a));
+    for (from, to) in path
+        .windows(2)
+        .map(|pair| (pair[0], pair[1]))
+        .chain(closing)
+    {
+        let length = (to.x - from.x).abs().max((to.y - from.y).abs()).ceil() as u32;
+        for index in 0..=length {
+            let t = if length == 0 {
+                0.0
+            } else {
+                index as f32 / length as f32
+            };
+            let x = (from.x + (to.x - from.x) * t) as u32;
+            let y = (from.y + (to.y - from.y) * t) as u32;
+            if (step / DASH).is_multiple_of(2) {
+                paint(pixels, size, (x, x + 1), (y, y + 1), [255; 4]);
+            }
+            step += 1;
+        }
+    }
+}
+
 /// Desenha a etiqueta `LxA` sob o canto inferior direito da seleção, ou acima dele se não couber.
 /// Input: buffer BGRA, tamanho do buffer, `corner` da seleção e `dimensions` | Output: efeito no buffer.
 fn draw_label(pixels: &mut [u8], size: (u32, u32), corner: (u32, u32), dimensions: (u32, u32)) {
@@ -391,7 +431,7 @@ struct Buffers {
 }
 
 /// Pedido que a seleção ao vivo entrega ao app em vez de um recorte imediato.
-/// Armazena: variantes `Delayed` e `Window` | Principais métodos: nenhum (tipo de dados).
+/// Armazena: variantes `Delayed`, `Window` e `Record` | Principais métodos: nenhum (tipo de dados).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Handoff {
     /// Área escolhida, a capturar de novo depois da contagem.
@@ -405,6 +445,15 @@ pub enum Handoff {
     Window {
         /// Segundos da contagem.
         delay_secs: u8,
+    },
+    /// Gravação de vídeo do alvo escolhido.
+    Record {
+        /// O que gravar.
+        target: RecordingTarget,
+        /// Grava o áudio do sistema.
+        with_system_audio: bool,
+        /// Grava o microfone.
+        with_mic: bool,
     },
 }
 
@@ -444,8 +493,12 @@ struct App {
     scale: Option<f32>,
     /// Pede novo desenho.
     dirty: bool,
-    /// Seleção confirmada.
+    /// Seleção confirmada; no laço, a caixa que o contém.
     selection: Option<Rect>,
+    /// Contorno do laço em andamento ou confirmado.
+    lasso: Vec<Point>,
+    /// Indica que a seleção confirmada é o contorno do laço.
+    lasso_done: bool,
     /// Cancelamento pedido ou janela fechada.
     cancelled: bool,
     /// Resposta do compositor sobre o último commit com acompanhamento.
@@ -453,6 +506,12 @@ struct App {
 }
 
 impl App {
+    /// Gesto escolhido na barra; sem barra, retângulo.
+    /// Input: `&self` | Output: `ToolMode`.
+    fn tool(&self) -> ToolMode {
+        self.bar.as_ref().map_or(ToolMode::Rect, |bar| bar.mode)
+    }
+
     /// Aciona o botão da barra se o ponteiro foi solto sobre o mesmo em que foi pressionado.
     /// Input: `&mut self` | Output: atualiza barra, `action`, `cancelled` e `dirty`.
     fn release_on_bar(&mut self) {
@@ -510,6 +569,7 @@ impl App {
                 height,
             });
         }
+        let tool = self.tool();
         let Some(buffers) = self.buffers.as_mut() else {
             return Ok(false);
         };
@@ -535,7 +595,19 @@ impl App {
                 (width - edge, width),
                 (0, height),
             );
-            if let Some(start) = self.start {
+            if tool == ToolMode::Lasso && !self.lasso.is_empty() {
+                draw_path(&mut pixels, self.size, &self.lasso);
+                let (min, max) = path_bounds(&self.lasso);
+                if let Some(scale) = self.scale {
+                    let dimensions = selection_pixels(min, max, scale);
+                    draw_label(
+                        &mut pixels,
+                        self.size,
+                        (max.x as u32, max.y as u32),
+                        dimensions,
+                    );
+                }
+            } else if let Some(start) = self.start {
                 let end = self.pointer;
                 let x = (start.x.min(end.x) as u32, start.x.max(end.x) as u32);
                 let y = (start.y.min(end.y) as u32, start.y.max(end.y) as u32);
@@ -706,6 +778,14 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
                 ..
             } => {
                 state.pointer = Point::new(surface_x as f32, surface_y as f32);
+                if state.start.is_some() && state.tool() == ToolMode::Lasso {
+                    let moved = state.lasso.last().is_none_or(|last| {
+                        (last.x - state.pointer.x).abs() + (last.y - state.pointer.y).abs() >= 2.0
+                    });
+                    if moved {
+                        state.lasso.push(state.pointer);
+                    }
+                }
                 state.dirty |= state.start.is_some();
             }
             wl_pointer::Event::Button {
@@ -726,11 +806,23 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
                         Some(button) => state.pressed = button,
                         None => {
                             state.start = Some(state.pointer);
+                            state.lasso = vec![state.pointer];
                             state.dirty = true;
                         }
                     }
                 } else if button == 0x110 {
-                    if let Some(start) = state.start {
+                    if let (Some(_), ToolMode::Lasso) = (state.start, state.tool()) {
+                        let (min, max) = path_bounds(&state.lasso);
+                        if state.lasso.len() >= 3 && max.x - min.x >= 2.0 && max.y - min.y >= 2.0 {
+                            state.selection =
+                                Some(Rect::new(min.x, min.y, max.x - min.x, max.y - min.y));
+                            state.lasso_done = true;
+                        } else {
+                            state.start = None;
+                            state.lasso.clear();
+                            state.dirty = true;
+                        }
+                    } else if let Some(start) = state.start {
                         let end = state.pointer;
                         let rect = Rect::new(start.x, start.y, end.x - start.x, end.y - start.y)
                             .normalized();
@@ -955,6 +1047,8 @@ fn select_and_measure(
         scale: None,
         dirty: false,
         selection: None,
+        lasso: Vec::new(),
+        lasso_done: false,
         cancelled: false,
         presented: None,
     };
@@ -979,6 +1073,20 @@ fn select_and_measure(
         Some(None)
     } else if app.action == Some(BarAction::Window) {
         Some(Some(Handoff::Window { delay_secs }))
+    } else if matches!(
+        app.action,
+        Some(BarAction::RecordFull | BarAction::RecordWindow)
+    ) {
+        let bar = app.bar.as_ref();
+        Some(Some(Handoff::Record {
+            target: if app.action == Some(BarAction::RecordFull) {
+                RecordingTarget::Fullscreen
+            } else {
+                RecordingTarget::Window
+            },
+            with_system_audio: bar.is_some_and(|b| b.audio),
+            with_mic: bar.is_some_and(|b| b.mic),
+        }))
     } else if full && delay_secs > 0 {
         Some(Some(Handoff::Delayed {
             delay_secs,
@@ -1027,27 +1135,65 @@ fn select_and_measure(
     let visible_marker = contamination(&baseline, &during, &border);
     let see_through = unchanged_fraction(&baseline, &during, &inner);
     let blackened = blackened_fraction(&baseline, &during, &inner);
+    let recording = app.tool() == ToolMode::RecordRect;
     let region = match app.selection {
+        Some(_) if !full && app.lasso_done => {
+            transform.map_path(&app.lasso).map_err(|e| e.to_string())?
+        }
         Some(rect) if !full => transform.map_rect(rect).map_err(|e| e.to_string())?,
         _ => transform.full_region(),
     };
+    if recording {
+        toplevel.destroy();
+        shell.destroy();
+        surface.destroy();
+        queue.roundtrip(&mut app).map_err(|e| e.to_string())?;
+        let bar = app.bar.as_ref();
+        return Ok(Report {
+            text: "área escolhida para gravação\n".to_string(),
+            image: None,
+            handoff: Some(Handoff::Record {
+                target: RecordingTarget::Region {
+                    rect: Rect::new(
+                        region.x as f32,
+                        region.y as f32,
+                        region.width as f32,
+                        region.height as f32,
+                    ),
+                    full_width: source.width,
+                    full_height: source.height,
+                },
+                with_system_audio: bar.is_some_and(|b| b.audio),
+                with_mic: bar.is_some_and(|b| b.mic),
+            }),
+            cancelled: false,
+        });
+    }
     if delay_secs > 0 {
         toplevel.destroy();
         shell.destroy();
         surface.destroy();
         queue.roundtrip(&mut app).map_err(|e| e.to_string())?;
-        let area = Rect::new(
-            region.x as f32,
-            region.y as f32,
-            region.width as f32,
-            region.height as f32,
-        );
+        let selection = match &region.polygon {
+            Some(polygon) => Selection::Lasso(
+                polygon
+                    .iter()
+                    .map(|p| Point::new(p.x + region.x as f32, p.y + region.y as f32))
+                    .collect(),
+            ),
+            None => Selection::Rect(Rect::new(
+                region.x as f32,
+                region.y as f32,
+                region.width as f32,
+                region.height as f32,
+            )),
+        };
         return Ok(Report {
             text: "área escolhida; a captura acontece depois da contagem\n".to_string(),
             image: None,
             handoff: Some(Handoff::Delayed {
                 delay_secs,
-                selection: Selection::Rect(area),
+                selection,
             }),
             cancelled: false,
         });
@@ -1363,6 +1509,27 @@ mod tests {
         assert!(painted((60, 58)).last().is_some_and(|row| *row < 58));
         // Junto à direita continua inteira: 4 caracteres ocupam 38x18.
         assert_eq!(painted((100, 20)).len(), 38 * 18);
+    }
+
+    #[test]
+    fn lasso_path_is_bounded_and_painted_inside_the_buffer() {
+        let path = [
+            Point::new(10.0, 20.0),
+            Point::new(40.0, 25.0),
+            Point::new(25.0, 50.0),
+        ];
+        let (min, max) = path_bounds(&path);
+        assert_eq!((min.x, min.y, max.x, max.y), (10.0, 20.0, 40.0, 50.0));
+        let mut pixels = vec![0u8; 60 * 60 * 4];
+        draw_path(&mut pixels, (60, 60), &path);
+        let painted = pixels.chunks(4).filter(|p| p[3] == 255).count();
+        assert!(painted > 30, "o contorno deveria aparecer: {painted}");
+        // Só há pixels no retângulo do traçado.
+        let outside = (0..60usize)
+            .flat_map(|y| (0..60usize).map(move |x| (x, y)))
+            .filter(|(x, y)| !(10..=40).contains(x) || !(20..=50).contains(y))
+            .any(|(x, y)| pixels[(y * 60 + x) * 4 + 3] != 0);
+        assert!(!outside);
     }
 
     #[test]
