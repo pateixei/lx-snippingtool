@@ -1,0 +1,13 @@
+diff --git a/crates/lx-snip-core/tests/settings_tests.rs b/crates/lx-snip-core/tests/settings_tests.rs
+index 5e9ef2e..c3aac90 100644
+--- a/crates/lx-snip-core/tests/settings_tests.rs
++++ b/crates/lx-snip-core/tests/settings_tests.rs
+@@ -349,6 +349,8 @@ fn sanitized_keeps_a_valid_config_untouched() {
+         theme: ThemePreference::Light,
+         private_mode: true,
+         timing: TimingPreference::Live,
++        // Campo da tarefa 2B.1; 38 está dentro do domínio (0..=90).
++        overlay_opacity: 38,
+     };
+     assert_eq!(config.clone().sanitized(), config);
+     assert_eq!(AppConfig::default().sanitized(), AppConfig::default());

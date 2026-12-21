@@ -27,7 +27,7 @@ Commands:
   run|ask <task-type> [options]    Send a single text prompt to Polystrata and print the response
 
 Valid task types:
-  core, unit-tests, docs, pr-triage
+  core, app, unit-tests, docs, pr-triage
 
 Agent and session options:
   --prompt <text>                  Task instruction (reads stdin when omitted)
@@ -60,7 +60,7 @@ default = {
     "mode": "auto",
     "endpoint": "http://localhost:8091",
     "model": "auto",
-    "allowed_tasks": ["core", "unit-tests", "docs", "pr-triage"],
+    "allowed_tasks": ["core", "app", "unit-tests", "docs", "pr-triage"],
 }
 if not os.path.exists(path):
     with open(path, "w", encoding="utf-8") as f:
@@ -89,7 +89,7 @@ case "$CMD" in
 import json, sys
 
 path, cmd, *args = sys.argv[1:]
-VALID_TASKS = ["core", "unit-tests", "docs", "pr-triage"]
+VALID_TASKS = ["core", "app", "unit-tests", "docs", "pr-triage"]
 
 with open(path, "r", encoding="utf-8") as f:
     cfg = json.load(f)
