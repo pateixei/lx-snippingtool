@@ -4,7 +4,7 @@
 //! CLI, histórico em disco, cena de anotações, exportação destrutiva, importação limitada de imagens, estado da tela inicial e coordenador de captura,
 //! traits de plataforma, plano puro de salvamento de capturas, atalhos globais e telemetria).
 //! Principais itens: `capture`, `config`, `delivery`, `export`, `flow`, `geometry`, `home`, `import`, `launch`,
-//! `platform`, `prefs_form`, `save_plan`, `scene`, `settings`, `shortcuts`, `storage` e `telemetry`.
+//! `desktop`, `platform`, `prefs_form`, `save_plan`, `scene`, `settings`, `shortcuts`, `storage` e `telemetry`.
 //! Última alteração: 2026-12-21
 
 #![warn(missing_docs)]
@@ -12,6 +12,7 @@
 pub mod capture;
 pub mod config;
 pub mod delivery;
+pub mod desktop;
 pub mod export;
 pub mod flow;
 pub mod geometry;
