@@ -17,6 +17,7 @@ use lx_snip_core::config::{
 };
 use lx_snip_core::delivery::{AfterCapture, EntryPoint};
 use lx_snip_core::export::ExportFormat;
+use lx_snip_core::i18n::LanguagePreference;
 use lx_snip_core::settings::{
     file_name_with_extension, render_file_name, resolve_launch, unique_path, EntryDefaults,
     FileNameError, LaunchOverrides, LaunchSettings, Stamp, MAX_FILE_NAME_CHARS,
@@ -351,6 +352,8 @@ fn sanitized_keeps_a_valid_config_untouched() {
         timing: TimingPreference::Live,
         // Campo da tarefa 2B.1; 38 está dentro do domínio (0..=90).
         overlay_opacity: 38,
+        // Campo da tarefa 2D.2.
+        language: LanguagePreference::En,
     };
     assert_eq!(config.clone().sanitized(), config);
     assert_eq!(AppConfig::default().sanitized(), AppConfig::default());
