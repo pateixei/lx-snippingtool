@@ -1,14 +1,19 @@
 //! Módulo: `config`
-//! Objetivos: Definir o esquema de configuração da aplicação e garantir leitura e gravação atômica em TOML.
-//! Principais itens: `CaptureMode`, `AppConfig`, `default_notify`, `ConfigError`, `default_config_path`,
+//! Objetivos: Definir o esquema de configuração da aplicação, aplicar os padrões e limites das
+//! preferências da Fase 2 (destino de salvamento, nome de arquivo, formato de imagem, qualidade
+//! JPEG, tema, modo privado e temporização) e garantir leitura e gravação atômica em TOML.
+//! Principais itens: `CaptureMode`, `ImageFormat`, `ThemePreference`, `TimingPreference`,
+//! `AppConfig` (com `sanitized` e `export_format`), `DEFAULT_FILE_NAME_PATTERN`,
+//! `VALID_DELAY_SECS`, `is_valid_delay`, `default_notify`, `ConfigError`, `default_config_path`,
 //! `load_or_default` e `save_atomic`.
-//! Última alteração: 2026-12-19
+//! Última alteração: 2026-12-21
 
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::delivery::AfterCapture;
+use crate::export::{ExportFormat, DEFAULT_JPEG_QUALITY};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -16,6 +21,18 @@ use uuid::Uuid;
 
 /// Limite padrão de capturas PNG mantidas no histórico local.
 pub const DEFAULT_HISTORY_MAX_ITEMS: usize = 50;
+
+/// Padrão inicial do nome de arquivo das capturas salvas.
+pub const DEFAULT_FILE_NAME_PATTERN: &str = "Snip_{date}_{time}";
+
+/// Atrasos aceitos, em segundos.
+pub const VALID_DELAY_SECS: [u8; 4] = [0, 3, 5, 10];
+
+/// Indica se `secs` é um atraso aceito (`0`, `3`, `5` ou `10`).
+/// Input: `secs` candidato | Output: `true` quando `secs` está em `VALID_DELAY_SECS`.
+pub fn is_valid_delay(secs: u8) -> bool {
+    VALID_DELAY_SECS.contains(&secs)
+}
 
 /// Enumera os modos de captura e gravação suportados pela aplicação.
 /// Armazena: variantes `Rect`, `Freeform`, `Window`, `Fullscreen` e `Record` | Principais métodos: nenhum (tipo de dados).
@@ -35,12 +52,93 @@ pub enum CaptureMode {
     Record,
 }
 
+/// Enumera os formatos de imagem suportados para as capturas salvas em disco.
+/// Armazena: variantes `Png` (padrão) e `Jpeg` | Principais métodos: `extension` e `to_export`.
+/// Serializa em TOML com `rename_all = "kebab-case"` (`png` e `jpeg`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum ImageFormat {
+    /// PNG sem perdas.
+    #[default]
+    Png,
+    /// JPEG com perda controlada pela qualidade escolhida.
+    Jpeg,
+}
+
+/// Enumera as preferências de tema visual da interface.
+/// Armazena: variantes `System` (padrão), `Light` e `Dark` | Principais métodos: nenhum (tipo de dados).
+/// Serializa em TOML com `rename_all = "kebab-case"` (`system`, `light` e `dark`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum ThemePreference {
+    /// Seguir o tema do ambiente de desktop.
+    #[default]
+    System,
+    /// Forçar o tema claro.
+    Light,
+    /// Forçar o tema escuro.
+    Dark,
+}
+
+/// Enumera as preferências de temporização da captura.
+/// Armazena: variantes `Auto` (padrão), `Frozen` e `Live` | Principais métodos: nenhum (tipo de dados).
+/// Serializa em TOML com `rename_all = "kebab-case"` (`auto`, `frozen` e `live`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum TimingPreference {
+    /// Decidir automaticamente conforme o conteúdo da tela.
+    #[default]
+    Auto,
+    /// Congelar a imagem exibida durante a seleção.
+    Frozen,
+    /// Manter a captura ao vivo durante a seleção.
+    Live,
+}
+
+impl ImageFormat {
+    /// Devolve a extensão de arquivo sem ponto para o formato escolhido.
+    /// Input: `self` (o formato) | Output: `"png"` para `Png` e `"jpg"` para `Jpeg`.
+    pub fn extension(self) -> &'static str {
+        match self {
+            ImageFormat::Png => "png",
+            ImageFormat::Jpeg => "jpg",
+        }
+    }
+
+    /// Converte a preferência de formato no contrato de exportação de imagens.
+    /// Input: `self` (o formato) e `jpeg_quality` bruta | Output: `ExportFormat::Png` ou
+    /// `ExportFormat::Jpeg` com a qualidade limitada a `1..=100`.
+    pub fn to_export(self, jpeg_quality: u8) -> ExportFormat {
+        match self {
+            ImageFormat::Png => ExportFormat::Png,
+            ImageFormat::Jpeg => ExportFormat::Jpeg {
+                quality: jpeg_quality.clamp(1, 100),
+            },
+        }
+    }
+}
+
+impl From<TimingPreference> for crate::capture::CaptureTiming {
+    /// Converte a preferência de temporização persistida no contrato de captura.
+    /// Input: `value` (a preferência) | Output: `CaptureTiming` correspondente.
+    fn from(value: TimingPreference) -> Self {
+        match value {
+            TimingPreference::Auto => crate::capture::CaptureTiming::Auto,
+            TimingPreference::Frozen => crate::capture::CaptureTiming::Frozen,
+            TimingPreference::Live => crate::capture::CaptureTiming::Live,
+        }
+    }
+}
+
 /// Representa a configuração persistente do usuário armazenada em `config.toml`.
 /// Armazena: `default_mode`, `default_delay_secs`, `auto_copy`, `save_original_to_history`,
-/// `history_max_items`, `after_capture` e `notify` | Principais métodos: `Default::default`.
+/// `history_max_items`, `after_capture`, `notify`, `save_dir`, `file_name_pattern`,
+/// `image_format`, `jpeg_quality`, `theme`, `private_mode` e `timing` |
+/// Principais métodos: `Default::default`, `sanitized` e `export_format`.
 ///
-/// Arquivos antigos, escritos antes das chaves `after_capture` e `notify`, continuam carregando
-/// com os padrões dos campos, sem alterar as demais preferências.
+/// Arquivos antigos, escritos antes das chaves `after_capture`, `notify` e das preferências da
+/// Fase 2, continuam carregando com os padrões dos campos ausentes, sem alterar as demais
+/// preferências já gravadas.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -53,6 +151,10 @@ pub struct AppConfig {
     /// Define se a captura original não editada é salva automaticamente no histórico local antes da edição.
     pub save_original_to_history: bool,
     /// Quantidade máxima de arquivos PNG mantidos no histórico local.
+    ///
+    /// Com `0`, `SnipStore::prune` apaga todas as entradas, inclusive a recém salva por
+    /// `save_png`, ou seja, o histórico fica efetivamente vazio; `sanitized` mantém o valor
+    /// informado, sem corrigi-lo.
     pub history_max_items: usize,
     /// Destino preferido após a captura; `None` mantém o comportamento do ponto de entrada.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -60,6 +162,21 @@ pub struct AppConfig {
     /// Notificar após copiar; ausente em arquivos antigos significa `true`.
     #[serde(default = "default_notify")]
     pub notify: bool,
+    /// Diretório onde as capturas são gravadas; `None` mantém o destino padrão da plataforma.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub save_dir: Option<PathBuf>,
+    /// Padrão do nome de arquivo das capturas salvas, com tokens entre chaves.
+    pub file_name_pattern: String,
+    /// Formato de imagem usado ao salvar as capturas.
+    pub image_format: ImageFormat,
+    /// Qualidade JPEG escolhida (`1..=100`), usada apenas quando `image_format` é `Jpeg`.
+    pub jpeg_quality: u8,
+    /// Preferência de tema visual da interface.
+    pub theme: ThemePreference,
+    /// Modo privado: bloqueia qualquer persistência local da captura.
+    pub private_mode: bool,
+    /// Preferência de temporização da captura.
+    pub timing: TimingPreference,
 }
 
 /// Valor padrão de `AppConfig::notify`, preservando o comportamento atual de notificar após copiar.
@@ -80,7 +197,47 @@ impl Default for AppConfig {
             history_max_items: DEFAULT_HISTORY_MAX_ITEMS,
             after_capture: None,
             notify: default_notify(),
+            save_dir: None,
+            file_name_pattern: DEFAULT_FILE_NAME_PATTERN.to_string(),
+            image_format: ImageFormat::Png,
+            jpeg_quality: DEFAULT_JPEG_QUALITY,
+            theme: ThemePreference::System,
+            private_mode: false,
+            timing: TimingPreference::Auto,
         }
+    }
+}
+
+impl AppConfig {
+    /// Corrige valores fora do domínio sem alterar os demais campos da configuração.
+    /// Input: `self` (a configuração possivelmente inconsistente) | Output: `AppConfig` saneado.
+    ///
+    /// Regras: atraso inválido vira `0`; `jpeg_quality` é limitada a `1..=100`; um padrão de nome
+    /// vazio volta para `DEFAULT_FILE_NAME_PATTERN` (padrões não vazios são mantidos exatamente
+    /// como estão); `save_dir` vazio vira `None`; `history_max_items` nunca muda.
+    pub fn sanitized(self) -> AppConfig {
+        let mut clean = self;
+        if !is_valid_delay(clean.default_delay_secs) {
+            clean.default_delay_secs = 0;
+        }
+        clean.jpeg_quality = clean.jpeg_quality.clamp(1, 100);
+        if clean.file_name_pattern.trim().is_empty() {
+            clean.file_name_pattern = DEFAULT_FILE_NAME_PATTERN.to_string();
+        }
+        if clean
+            .save_dir
+            .as_ref()
+            .is_some_and(|dir| dir.as_os_str().is_empty())
+        {
+            clean.save_dir = None;
+        }
+        clean
+    }
+
+    /// Devolve o contrato de exportação correspondente às preferências de formato e qualidade.
+    /// Input: `self` (as preferências) | Output: `ExportFormat` com a qualidade já limitada.
+    pub fn export_format(&self) -> ExportFormat {
+        self.image_format.to_export(self.jpeg_quality)
     }
 }
 
@@ -243,6 +400,13 @@ mod tests {
             history_max_items: 25,
             after_capture: Some(AfterCapture::CopyEdit),
             notify: false,
+            save_dir: Some(PathBuf::from("/tmp/lx-snips")),
+            file_name_pattern: "Tela {date}".to_string(),
+            image_format: ImageFormat::Jpeg,
+            jpeg_quality: 70,
+            theme: ThemePreference::Dark,
+            private_mode: true,
+            timing: TimingPreference::Live,
         };
 
         save_atomic_to(&cfg, &path).unwrap();
@@ -253,6 +417,108 @@ mod tests {
         assert_eq!(loaded, cfg);
         assert!(written.contains("after_capture = \"copy-edit\""));
         assert!(written.contains("notify = false"));
+        assert!(written.contains("file_name_pattern = \"Tela {date}\""));
+        assert!(written.contains("image_format = \"jpeg\""));
+        assert!(written.contains("jpeg_quality = 70"));
+        assert!(written.contains("theme = \"dark\""));
+        assert!(written.contains("private_mode = true"));
+        assert!(written.contains("timing = \"live\""));
+    }
+
+    #[test]
+    fn legacy_file_fills_the_phase_two_defaults() {
+        let path = temp_path("legacy-phase-two.toml");
+        fs::write(
+            &path,
+            "default_mode = \"window\"\ndefault_delay_secs = 5\nnotify = false\n",
+        )
+        .unwrap();
+        let cfg = load_or_default_from(&path).unwrap();
+        let _ = fs::remove_file(&path);
+
+        assert_eq!(cfg.default_mode, CaptureMode::Window);
+        assert_eq!(cfg.default_delay_secs, 5);
+        assert!(!cfg.notify);
+        assert_eq!(
+            cfg,
+            AppConfig {
+                default_mode: CaptureMode::Window,
+                default_delay_secs: 5,
+                notify: false,
+                ..AppConfig::default()
+            }
+        );
+    }
+
+    #[test]
+    fn saving_the_default_omits_save_dir() {
+        let path = temp_path("save-dir-omitted.toml");
+        save_atomic_to(&AppConfig::default(), &path).unwrap();
+        let written = fs::read_to_string(&path).unwrap();
+        let loaded = load_or_default_from(&path).unwrap();
+        let _ = fs::remove_file(&path);
+
+        assert!(!written.contains("save_dir"), "{written}");
+        assert!(written.contains("file_name_pattern = \"Snip_{date}_{time}\""));
+        assert!(written.contains("image_format = \"png\""));
+        assert!(written.contains("jpeg_quality = 90"));
+        assert!(written.contains("theme = \"system\""));
+        assert!(written.contains("private_mode = false"));
+        assert!(written.contains("timing = \"auto\""));
+        assert_eq!(loaded, AppConfig::default());
+    }
+
+    #[test]
+    fn sanitized_fixes_only_the_fields_outside_the_domain() {
+        let cfg = AppConfig {
+            default_mode: CaptureMode::Record,
+            default_delay_secs: 7,
+            auto_copy: true,
+            save_original_to_history: true,
+            history_max_items: 0,
+            after_capture: Some(AfterCapture::Edit),
+            notify: false,
+            save_dir: Some(PathBuf::new()),
+            file_name_pattern: "   ".to_string(),
+            image_format: ImageFormat::Jpeg,
+            jpeg_quality: 200,
+            theme: ThemePreference::Light,
+            private_mode: true,
+            timing: TimingPreference::Frozen,
+        };
+        let clean = cfg.sanitized();
+
+        assert_eq!(clean.default_delay_secs, 0);
+        assert_eq!(clean.jpeg_quality, 100);
+        assert_eq!(clean.file_name_pattern, DEFAULT_FILE_NAME_PATTERN);
+        assert_eq!(clean.save_dir, None);
+        assert_eq!(clean.history_max_items, 0);
+        assert_eq!(clean.default_mode, CaptureMode::Record);
+        assert!(clean.auto_copy);
+        assert!(clean.save_original_to_history);
+        assert_eq!(clean.after_capture, Some(AfterCapture::Edit));
+        assert!(!clean.notify);
+        assert_eq!(clean.image_format, ImageFormat::Jpeg);
+        assert_eq!(clean.theme, ThemePreference::Light);
+        assert!(clean.private_mode);
+        assert_eq!(clean.timing, TimingPreference::Frozen);
+        assert_eq!(clean.clone().sanitized(), clean);
+    }
+
+    #[test]
+    fn export_format_follows_image_format_and_quality() {
+        let png = AppConfig::default();
+        assert_eq!(png.export_format(), crate::export::ExportFormat::Png);
+
+        let jpeg = AppConfig {
+            image_format: ImageFormat::Jpeg,
+            jpeg_quality: 0,
+            ..AppConfig::default()
+        };
+        assert_eq!(
+            jpeg.export_format(),
+            crate::export::ExportFormat::Jpeg { quality: 1 }
+        );
     }
 
     #[test]
