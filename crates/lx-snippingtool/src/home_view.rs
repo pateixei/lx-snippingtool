@@ -4,7 +4,7 @@
 //! E/S para o `AppCore`, exibindo o rascunho de preferências com prévia do nome de arquivo e usando
 //! textos pelo catálogo `lx_snip_core::i18n`, com seletor de idioma e dicas.
 //! Principais itens: `HomeScreen` (incluindo `HomeScreen::with_settings_open`), `HomeViewMessage`,
-//! `HomeEffect` e a opção privada `Choice`.
+//! `HomeEffect`, a opção privada `Choice` e o tratamento de arquivos soltos na janela.
 //! Última alteração: 2026-12-21
 
 use std::path::PathBuf;
@@ -25,7 +25,7 @@ use lx_snip_core::i18n::{
     text as tr, text_with, theme_text, timing_text, Language, LanguagePreference, Msg,
     LANGUAGE_CHOICES,
 };
-use lx_snip_core::import::ImportedImage;
+use lx_snip_core::import::{has_supported_extension, ImportedImage};
 use lx_snip_core::launch::capture_command_args;
 use lx_snip_core::prefs_form::{
     format_label, SettingsDraft, SettingsEdit, AFTER_CHOICES, FORMAT_CHOICES, THEME_CHOICES,
@@ -37,7 +37,7 @@ use crate::image_sources;
 
 /// Mensagens da tela inicial e do painel de Ajustes tratadas por `HomeScreen::update`.
 /// Armazena: variantes `Home`, `Edit`, `PickSaveDir`, `SaveDirPicked`, `SaveSettings`,
-/// `CloseSettings`, `RestoreDefaults`, `FilePicked`, `ImageLoaded` e `SettingsSaved` |
+/// `CloseSettings`, `RestoreDefaults`, `FilePicked`, `ImageLoaded`, `SettingsSaved` e `FileDropped` |
 /// Principais métodos: nenhum (tipo de dados).
 #[derive(Debug, Clone)]
 pub enum HomeViewMessage {
@@ -61,6 +61,8 @@ pub enum HomeViewMessage {
     ImageLoaded(Result<ImportedImage, String>),
     /// Resultado da gravação das preferências.
     SettingsSaved(Result<AppConfig, String>),
+    /// Arquivo solto sobre a janela.
+    FileDropped(PathBuf),
 }
 
 /// Efeito de E/S pedido ao `AppCore` pela tela inicial.
@@ -181,6 +183,14 @@ impl HomeScreen {
                 }
             },
             HomeViewMessage::SettingsSaved(res) => self.update_settings_saved(res),
+            HomeViewMessage::FileDropped(path) => {
+                if has_supported_extension(&path) {
+                    Some(HomeEffect::LoadFile(path))
+                } else {
+                    self.status = Some(tr(self.lang, Msg::UnsupportedFile).to_string());
+                    None
+                }
+            }
         }
     }
 

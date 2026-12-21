@@ -1,7 +1,9 @@
 //! Módulo: `main`
 //! Objetivos: Ponto de entrada do binário `lx-snippingtool`, incluindo a abertura direta dos Ajustes (`--settings`),
 //! gerenciando parsing de CLI, trava de instância única, despacho entre runners (`iced::daemon` no X11/GNOME/Windows e `iced_layershell` no KDE/wlroots), integração opcional com GTK4/Libadwaita no Linux, bandeja/atalho global (`--tray`), abertura de pasta salva execução dos efeitos do coordenador de captura congelada e manutenção de clipboard/notificação pós-saída.
-//! Principais itens: o módulo `cli` (argumentos de linha de comando), `delivery_plan`, `editor_from_reader`, `editor_from_file`, `resolve_live`, `FrozenFrame`, `try_capture_lock`, `spawn_capture`, `run_desktop_command`, `ICON_SVG`, `AppPhase`, `AppMessage`, `AppCore`, `IcedApp`, `LayerShellApp` (Linux), `open_settings_process`, `open_saved_folder` e `main`
+//! Principais itens: o módulo `cli` (argumentos de linha de comando), `delivery_plan`, `editor_from_reader`, `editor_from_file`, `resolve_live`, `FrozenFrame`, `try_capture_lock`, `spawn_capture`, `run_desktop_command`, `ICON_SVG`, `AppPhase`, `AppMessage`, `AppCore`, `IcedApp`, `LayerShellApp` (Linux), `open_settings_process`, `open_file_in_new_editor`, `open_saved_folder` e `main`
+//! As janelas Iced escutam `Ctrl+O`, `Ctrl+V` e arquivos soltos, encaminhando as ações ao estado ou
+//! abrindo outro processo do editor sem perder a imagem e as anotações atuais.
 //! O módulo `shortcut_setup` executa a instalação e a remoção seguras do atalho global no Linux.
 //! Última alteração: 2026-12-21
 
@@ -68,9 +70,10 @@ use lx_snip_core::config::{load_or_default, AppConfig, CaptureMode, TimingPrefer
 use lx_snip_core::delivery::{resolve, AfterCapture, DeliveryPlan, DeliveryRequest, EntryPoint};
 use lx_snip_core::export::{encode_rgba, render_and_export, ExportFormat};
 use lx_snip_core::flow::{CaptureCoordinator, CaptureEffect, CaptureEvent, CaptureRequest};
-use lx_snip_core::home::{recent_items_in, MAX_RECENTS};
-use lx_snip_core::import::{decode_image, ImportError, MAX_IMPORT_BYTES};
-use lx_snip_core::launch::{plan_launch, settings_command_args, LaunchIntent};
+use lx_snip_core::home::{recent_items_in, HomeMessage, MAX_RECENTS};
+use lx_snip_core::i18n::{system_language, text as i18n_text, Msg};
+use lx_snip_core::import::{decode_image, has_supported_extension, ImportError, MAX_IMPORT_BYTES};
+use lx_snip_core::launch::{editor_command_args, plan_launch, settings_command_args, LaunchIntent};
 use lx_snip_core::platform::{CaptureBackend, CapturedImage, OutputGeometry, WindowBounds};
 use lx_snip_core::scene::Point;
 use lx_snip_core::settings::{resolve_launch, EntryDefaults, LaunchOverrides};
@@ -345,6 +348,14 @@ enum AppMessage {
     FinishExit,
     ConfirmKey,
     WindowClosed(iced::window::Id),
+    /// Atalho `Ctrl+O` (abrir imagem) em uma janela Iced.
+    OpenShortcut,
+    /// Atalho `Ctrl+V` (colar imagem) em uma janela Iced.
+    PasteShortcut,
+    /// Arquivo solto sobre uma janela Iced.
+    FileDropped(PathBuf),
+    /// Resposta do seletor de arquivos aberto por `Ctrl+O` no editor.
+    EditorFilePicked(Result<Option<PathBuf>, String>),
 }
 
 /// Sessão de janela aberta no portal, guardada até o fim da contagem.
@@ -621,6 +632,37 @@ impl AppCore {
                 }
                 Task::none()
             }
+            AppMessage::OpenShortcut => match &self.phase {
+                AppPhase::Home(screen) if screen.settings.is_none() => Task::done(
+                    AppMessage::Home(HomeViewMessage::Home(HomeMessage::OpenFile)),
+                ),
+                AppPhase::Editor(_) if self.native_editor.is_none() => Task::perform(
+                    image_sources::pick_image_file(),
+                    AppMessage::EditorFilePicked,
+                ),
+                _ => Task::none(),
+            },
+            AppMessage::PasteShortcut => match &self.phase {
+                AppPhase::Home(screen) if screen.settings.is_none() => {
+                    Task::done(AppMessage::Home(HomeViewMessage::Home(HomeMessage::Paste)))
+                }
+                _ => Task::none(),
+            },
+            AppMessage::FileDropped(path) => match &self.phase {
+                AppPhase::Home(_) => {
+                    Task::done(AppMessage::Home(HomeViewMessage::FileDropped(path)))
+                }
+                AppPhase::Editor(_) => self.open_file_in_new_editor(path),
+                _ => Task::none(),
+            },
+            AppMessage::EditorFilePicked(res) => match res {
+                Ok(Some(path)) => self.open_file_in_new_editor(path),
+                Ok(None) => Task::none(),
+                Err(err) => {
+                    self.set_editor_status(err);
+                    Task::none()
+                }
+            },
             AppMessage::Cancel => {
                 if let AppPhase::Editor(ed) = &mut self.phase {
                     if !ed.curve_waypoints.is_empty() {
@@ -1906,6 +1948,33 @@ impl AppCore {
         Task::none()
     }
 
+    /// Abre um arquivo PNG/JPEG em outro processo do editor, sem fechar o editor atual.
+    /// Input: `&mut self` e `path` | Output: `Task::none()`; formato recusado ou falha ao criar o
+    /// processo vira mensagem na barra de status do editor.
+    fn open_file_in_new_editor(&mut self, path: PathBuf) -> Task<AppMessage> {
+        let lang = self.config.language.resolve(system_language());
+        if !has_supported_extension(&path) {
+            self.set_editor_status(i18n_text(lang, Msg::UnsupportedFile).to_string());
+            return Task::none();
+        }
+        if let Err(err) = spawn_capture(&editor_command_args(&path, self.private)) {
+            warn!(error = %err, "não foi possível abrir outro editor");
+            self.set_editor_status(format!("{}: {err}", path.display()));
+        }
+        Task::none()
+    }
+
+    /// Mostra uma mensagem na barra de status do editor aberto (Iced ou GTK).
+    /// Input: `&mut self` e `message` | Output: efeito colateral; nada fora da fase de editor.
+    fn set_editor_status(&mut self, message: String) {
+        if let AppPhase::Editor(editor) = &mut self.phase {
+            editor.status_text = Some(message);
+            if let Some(handle) = &self.native_editor {
+                handle.sync_scene(&editor.scene, editor.status_text.as_deref());
+            }
+        }
+    }
+
     /// Relê `config.toml` antes de salvar, para que Ajustes gravados em outra janela valham já.
     /// Input: `&mut self` | Output: a configuração saneada e relida (guardada em `self.config`), ou
     /// a configuração já carregada quando a leitura falha (com aviso no log).
@@ -3177,16 +3246,24 @@ fn start_capture_task(
     )
 }
 
-/// Assinatura compartilhada que escuta a tecla `Escape` (cancelamento) e eventos de fechamento de janelas.
+/// Assinatura compartilhada que escuta `Escape`, `Enter`, `Ctrl+O`, `Ctrl+V`, arquivos soltos e eventos de fechamento de janelas.
 /// Input: nenhum | Output: `Subscription<AppMessage>` combinada
 fn common_subscription() -> Subscription<AppMessage> {
-    let keys = keyboard::on_key_press(|key, _mods| match key {
+    let keys = keyboard::on_key_press(|key, mods| match key.as_ref() {
         keyboard::Key::Named(keyboard::key::Named::Escape) => Some(AppMessage::Cancel),
         keyboard::Key::Named(keyboard::key::Named::Enter) => Some(AppMessage::ConfirmKey),
+        keyboard::Key::Character("o") if mods.command() => Some(AppMessage::OpenShortcut),
+        keyboard::Key::Character("v") if mods.command() => Some(AppMessage::PasteShortcut),
+        _ => None,
+    });
+    let drops = iced::event::listen_with(|event, _status, _id| match event {
+        iced::Event::Window(iced::window::Event::FileDropped(path)) => {
+            Some(AppMessage::FileDropped(path))
+        }
         _ => None,
     });
     let closed = iced::window::close_events().map(AppMessage::WindowClosed);
-    Subscription::batch([keys, closed])
+    Subscription::batch([keys, drops, closed])
 }
 
 // --- Runner A: iced::daemon (GNOME Wayland + X11) ---
@@ -3455,13 +3532,13 @@ fn install_windows_shortcut() -> Result<(), String> {
     Ok(())
 }
 
-/// Inicia outro processo deste mesmo executável (captura disparada pela tela inicial ou Ajustes abertos pelo editor).
-/// Input: `args` com os argumentos de `capture_command_args` ou `settings_command_args` | Output: `Ok(())` quando o processo
+/// Inicia outro processo deste mesmo executável (captura, Ajustes ou outro editor).
+/// Input: `args` com os argumentos de `capture_command_args`, `settings_command_args` ou `editor_command_args` | Output: `Ok(())` quando o processo
 /// filho foi criado, ou a mensagem do erro.
 ///
 /// O `Child` é descartado de propósito: o filho continua depois de este processo sair, e a
 /// entrada padrão é nula para não segurar o terminal do chamador.
-fn spawn_capture(args: &[String]) -> Result<(), String> {
+fn spawn_capture<S: AsRef<std::ffi::OsStr>>(args: &[S]) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     Command::new(exe)
         .args(args)
@@ -4013,3 +4090,7 @@ mod open_with_acceptance;
 #[cfg(test)]
 #[path = "tests/desktop_install_acceptance.rs"]
 mod desktop_install_acceptance;
+
+#[cfg(test)]
+#[path = "tests/drop_open_acceptance.rs"]
+mod drop_open_acceptance;
